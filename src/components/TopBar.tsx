@@ -2,6 +2,7 @@ import React from "react";
 import {
   Cpu,
   Download,
+  FileText,
   FolderOpen,
   Gamepad2,
   Lock,
@@ -39,6 +40,7 @@ interface TopBarProps {
   onOpenPresets: () => void;
   onOpenFile: () => void;
   onOpenExport: () => void;
+  onOpenDebugLog: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -59,6 +61,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenPresets,
   onOpenFile,
   onOpenExport,
+  onOpenDebugLog,
 }) => {
   const applyBaseMode = (mode: "stretch" | "fit") => {
     if (!media) {
@@ -99,7 +102,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           <div className="w-6 h-6 bg-indigo-600 flex items-center justify-center rounded-[2px]">
             <Zap className="w-3.5 h-3.5 text-white fill-white" />
           </div>
-          <span className="font-bold tracking-tight text-xs text-white whitespace-nowrap">
+          <span className="font-bold tracking-tight text-sm text-white whitespace-nowrap">
             ZippyClip
           </span>
         </div>
@@ -125,17 +128,17 @@ export const TopBar: React.FC<TopBarProps> = ({
         </button>
 
         {media && (
-          <div className="hidden md:flex items-center gap-2 px-3 border-r border-slate-800 text-[11px] text-slate-400 min-w-0 flex-1 max-w-[340px]">
+          <div className="hidden md:flex items-center gap-2 px-3 border-r border-slate-800 text-xs text-slate-300 min-w-0 flex-1 max-w-[340px]">
             <span
-              className="text-slate-200 font-medium truncate min-w-0"
+              className="text-slate-100 font-medium truncate min-w-0"
               title={media.path}
             >
               {media.fileName}
             </span>
-            <span className="font-mono text-slate-400 whitespace-nowrap shrink-0">
+            <span className="font-mono text-[11px] text-slate-300 whitespace-nowrap shrink-0">
               {media.width}×{media.height}
             </span>
-            <span className="font-mono text-slate-500 whitespace-nowrap shrink-0 hidden xl:inline">
+            <span className="font-mono text-[11px] text-slate-400 whitespace-nowrap shrink-0 hidden xl:inline">
               {Math.round(media.fps)}fps • {formatFileSize(media.fileSize)}
             </span>
           </div>
@@ -145,7 +148,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       {/* Center: Flat Metro Output Resolution & Base Canvas Controls */}
       <div className="flex items-stretch shrink-0">
         <div className="flex items-center gap-1.5 px-2.5 border-l border-r border-slate-800 bg-[#0f131d]">
-          <span className="text-[11px] text-slate-400 whitespace-nowrap">Out:</span>
+          <span className="text-xs text-slate-300 whitespace-nowrap">Out:</span>
           <select
             value={outPresetId}
             onChange={(e) => onChangeOutPreset(e.target.value)}
@@ -174,7 +177,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 title="Custom output width (px)"
                 className="w-14 bg-slate-950 border border-slate-700 rounded-[2px] px-1 py-0.5 text-[11px] font-mono text-white focus:outline-none focus:border-indigo-500"
               />
-              <span className="text-[10px] text-slate-500">×</span>
+              <span className="text-xs text-slate-400">×</span>
               <input
                 type="number"
                 min={128}
@@ -196,18 +199,18 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={() => applyBaseMode("stretch")}
             disabled={!media}
             title="Stretch video to exactly fill the output frame"
-            className="px-2.5 flex items-center gap-1 text-[11px] font-medium text-slate-300 hover:text-white hover:bg-slate-800 disabled:opacity-35 border-r border-slate-800 whitespace-nowrap"
+            className="px-2.5 flex items-center gap-1.5 text-xs font-medium text-slate-200 hover:text-white hover:bg-slate-800 disabled:opacity-35 border-r border-slate-800 whitespace-nowrap"
           >
-            <Maximize2 className="w-3 h-3" />
+            <Maximize2 className="w-3.5 h-3.5" />
             <span>Stretch</span>
           </button>
           <button
             onClick={() => applyBaseMode("fit")}
             disabled={!media}
             title="Fit inside canvas preserving aspect ratio"
-            className="px-2.5 flex items-center gap-1 text-[11px] font-medium text-slate-300 hover:text-white hover:bg-slate-800 disabled:opacity-35 border-r border-slate-800 whitespace-nowrap"
+            className="px-2.5 flex items-center gap-1.5 text-xs font-medium text-slate-200 hover:text-white hover:bg-slate-800 disabled:opacity-35 border-r border-slate-800 whitespace-nowrap"
           >
-            <Scan className="w-3 h-3" />
+            <Scan className="w-3.5 h-3.5" />
             <span>Fit</span>
           </button>
           <button
@@ -218,31 +221,41 @@ export const TopBar: React.FC<TopBarProps> = ({
                 ? "Confirm changes and lock base canvas"
                 : "Unlock base video to stretch, zoom, or crop outer edges"
             }
-            className={`px-2.5 flex items-center gap-1 text-[11px] font-medium whitespace-nowrap transition-colors disabled:opacity-35 ${
+            className={`px-2.5 flex items-center gap-1.5 text-xs font-medium whitespace-nowrap transition-colors disabled:opacity-35 ${
               isBaseSelected
                 ? "bg-amber-500/20 text-amber-300"
-                : "text-slate-300 hover:text-white hover:bg-slate-800"
+                : "text-slate-200 hover:text-white hover:bg-slate-800"
             }`}
           >
-            {isBaseSelected ? <Lock className="w-3 h-3" /> : <Move className="w-3 h-3" />}
+            {isBaseSelected ? <Lock className="w-3.5 h-3.5" /> : <Move className="w-3.5 h-3.5" />}
             <span>{isBaseSelected ? "Lock Base" : "Edit Base"}</span>
           </button>
         </div>
       </div>
 
-      {/* Right: GPU Badge, Export with Balanced Size Estimate */}
+      {/* Right: Log, GPU Badge, Export with Balanced Size Estimate */}
       <div className="flex items-stretch shrink-0">
+        <button
+          onClick={onOpenDebugLog}
+          title="Open performance & debug log (zippyclip-debug.log)"
+          aria-label="Open performance debug log"
+          className="px-2.5 flex items-center gap-1.5 hover:bg-slate-800 text-xs font-medium text-slate-300 hover:text-white border-r border-slate-800 transition-colors whitespace-nowrap shrink-0"
+        >
+          <FileText className="w-3.5 h-3.5" />
+          <span className="hidden lg:inline">Log</span>
+        </button>
+
         {encoder && (
           <div
             title={`Hardware encoder: ${encoder.displayName}`}
-            className={`hidden md:flex items-center gap-1 px-2.5 border-r border-slate-800 text-[11px] font-semibold whitespace-nowrap ${
+            className={`hidden md:flex items-center gap-1 px-2.5 border-r border-slate-800 text-xs font-semibold whitespace-nowrap ${
               encoder.isHardware ? "text-emerald-400" : "text-amber-400"
             }`}
           >
             {encoder.isHardware ? (
-              <Sparkles className="w-3 h-3" />
+              <Sparkles className="w-3.5 h-3.5" />
             ) : (
-              <Cpu className="w-3 h-3" />
+              <Cpu className="w-3.5 h-3.5" />
             )}
             <span>
               {encoder.encoder === "h264_nvenc"
@@ -271,7 +284,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           <Download className="w-3.5 h-3.5" />
           <span>Export</span>
           {media && estimatedBalancedBytes > 0 && (
-            <span className="px-1.5 py-0.5 bg-black/25 rounded-[2px] text-[10px] font-mono font-normal text-indigo-100">
+            <span className="px-1.5 py-0.5 bg-black/25 rounded-[2px] text-[11px] font-mono font-normal text-indigo-100">
               ~{formatFileSize(estimatedBalancedBytes)}
             </span>
           )}

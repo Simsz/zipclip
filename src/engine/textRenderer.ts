@@ -1,4 +1,36 @@
-import type { TextOverlay } from "../types/project";
+import type { ImageOverlay, TextOverlay } from "../types/project";
+
+const imageCache = new Map<string, HTMLImageElement>();
+
+export function getCachedImage(
+  dataUrl: string,
+  onLoad?: () => void
+): HTMLImageElement | null {
+  let img = imageCache.get(dataUrl);
+  if (!img) {
+    img = new Image();
+    img.src = dataUrl;
+    if (onLoad) {
+      img.onload = onLoad;
+    }
+    imageCache.set(dataUrl, img);
+  }
+  return img.complete && img.naturalWidth > 0 ? img : null;
+}
+
+function loadImageAsync(dataUrl: string): Promise<HTMLImageElement> {
+  const existing = imageCache.get(dataUrl);
+  if (existing && existing.complete && existing.naturalWidth > 0) {
+    return Promise.resolve(existing);
+  }
+  return new Promise((resolve, reject) => {
+    const img = existing ?? new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Failed to decode watermark image"));
+    img.src = dataUrl;
+    imageCache.set(dataUrl, img);
+  });
+}
 
 function buildFontString(item: TextOverlay, baseFontPx: number): string {
   const weight = item.bold ? "700" : "500";
@@ -56,8 +88,6 @@ export function resetTextAspectRatio(
 ): TextOverlay {
   const { naturalAspect } = measureNaturalTextMetrics(item);
   const canvasAspect = canvasW / Math.max(canvasH, 1);
-  // In normalized canvas coords, visual aspect = (dest.w * canvasW) / (dest.h * canvasH)
-  // Keep current height fixed and recompute width so visual aspect === naturalAspect
   const newW = (item.dest.h * naturalAspect) / canvasAspect;
   return {
     ...item,
@@ -69,14 +99,37 @@ export function resetTextAspectRatio(
   };
 }
 
-export function renderTextOverlays(
+export function renderOverlayCanvas2D(
   ctx: CanvasRenderingContext2D,
   canvasW: number,
   canvasH: number,
-  items: TextOverlay[]
+  texts: TextOverlay[],
+  images: ImageOverlay[],
+  onImageLoaded?: () => void
 ) {
   ctx.clearRect(0, 0, canvasW, canvasH);
-  for (const item of items) {
+
+  // 1. Watermark Image Overlays (below text, above HUD/video)
+  for (const imgItem of images) {
+    if (!imgItem.enabled) continue;
+    const imgEl = getCachedImage(imgItem.dataUrl, onImageLoaded);
+    if (!imgEl) continue;
+
+    const boxW = imgItem.dest.w * canvasW;
+    const boxH = imgItem.dest.h * canvasH;
+    const cx = imgItem.dest.x * canvasW;
+    const cy = imgItem.dest.y * canvasH;
+
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, imgItem.opacity));
+    ctx.translate(cx, cy);
+    ctx.rotate((imgItem.dest.rotationDeg * Math.PI) / 180);
+    ctx.drawImage(imgEl, -boxW / 2, -boxH / 2, boxW, boxH);
+    ctx.restore();
+  }
+
+  // 2. Text Overlays
+  for (const item of texts) {
     if (!item.enabled || !item.text.trim()) continue;
     const metrics = measureNaturalTextMetrics(item);
     const boxW = item.dest.w * canvasW;
@@ -125,19 +178,23 @@ export function renderTextOverlays(
   }
 }
 
-export function renderTextLayerPngBase64(
+export async function renderOverlayLayerPngBase64(
   outW: number,
   outH: number,
-  items: TextOverlay[]
-): string | null {
-  const active = items.filter((t) => t.enabled && t.text.trim().length > 0);
-  if (active.length === 0) return null;
+  texts: TextOverlay[],
+  images: ImageOverlay[]
+): Promise<string | null> {
+  const activeTexts = texts.filter((t) => t.enabled && t.text.trim().length > 0);
+  const activeImages = images.filter((i) => i.enabled);
+  if (activeTexts.length === 0 && activeImages.length === 0) return null;
+
+  await Promise.all(activeImages.map((i) => loadImageAsync(i.dataUrl)));
 
   const canvas = document.createElement("canvas");
   canvas.width = outW;
   canvas.height = outH;
   const ctx = canvas.getContext("2d");
   if (!ctx) return null;
-  renderTextOverlays(ctx, outW, outH, active);
+  renderOverlayCanvas2D(ctx, outW, outH, activeTexts, activeImages);
   return canvas.toDataURL("image/png");
 }

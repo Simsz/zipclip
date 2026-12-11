@@ -80,16 +80,18 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           onClick={onStartFromBeginning}
           disabled={disabled}
           title="Start from beginning of clip (Home)"
+          aria-label="Start from beginning of clip"
           className={cellBtn}
         >
           <SkipBack className="w-3.5 h-3.5 text-indigo-400" />
-          <span className="hidden sm:inline text-[11px] font-medium">Start</span>
+          <span className="hidden sm:inline text-xs font-medium">Start</span>
         </button>
 
         <button
           onClick={() => onSkipSeconds(-5)}
           disabled={disabled}
           title="Rewind 5 seconds (J)"
+          aria-label="Rewind 5 seconds"
           className={cellBtn}
         >
           <Rewind className="w-3.5 h-3.5" />
@@ -99,6 +101,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           onClick={() => onStepFrame(-1)}
           disabled={disabled}
           title="Step back 1 frame (,)"
+          aria-label="Step back 1 frame"
           className={cellBtn}
         >
           <ChevronLeft className="w-3.5 h-3.5" />
@@ -108,6 +111,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           onClick={onTogglePlay}
           disabled={disabled}
           title={isPlaying ? "Pause (Space)" : "Play (Space)"}
+          aria-label={isPlaying ? "Pause" : "Play"}
           className="h-full px-4 bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-900 disabled:text-slate-600 text-white border-r border-slate-800 flex items-center justify-center transition-colors active:bg-indigo-700"
         >
           {isPlaying ? (
@@ -121,6 +125,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           onClick={() => onStepFrame(1)}
           disabled={disabled}
           title="Step forward 1 frame (.)"
+          aria-label="Step forward 1 frame"
           className={cellBtn}
         >
           <ChevronRight className="w-3.5 h-3.5" />
@@ -130,6 +135,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           onClick={() => onSkipSeconds(5)}
           disabled={disabled}
           title="Fast forward 5 seconds (L)"
+          aria-label="Fast forward 5 seconds"
           className={cellBtn}
         >
           <FastForward className="w-3.5 h-3.5" />
@@ -139,7 +145,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           onClick={cycleRate}
           disabled={disabled}
           title="Cycle playback speed (0.5×, 1×, 1.5×, 2×, 4×)"
-          className={`${cellBtn} font-mono text-[11px] font-semibold w-12`}
+          aria-label={`Playback speed ${playbackRate}x`}
+          className={`${cellBtn} font-mono text-xs font-semibold w-12`}
         >
           {playbackRate}×
         </button>
@@ -148,10 +155,11 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           onClick={onSkipToEnd4s}
           disabled={disabled}
           title="Skip to last 4 seconds of the clip to preview the ending (End)"
+          aria-label="Skip to last 4 seconds of clip"
           className={cellBtn}
         >
-          <span className="hidden sm:inline text-[11px] font-medium">End</span>
-          <span className="px-1 bg-indigo-500/20 text-[10px] font-mono text-indigo-300 rounded-[2px]">
+          <span className="hidden sm:inline text-xs font-medium">End</span>
+          <span className="px-1 bg-indigo-500/20 text-[11px] font-mono text-indigo-300 rounded-[2px]">
             -4s
           </span>
           <SkipForward className="w-3.5 h-3.5 text-indigo-400" />
@@ -164,20 +172,20 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           onClick={onSetClipStart}
           disabled={disabled}
           title="Trim away everything BEFORE the current frame — sets where your clip starts (I)"
-          className="h-full px-2.5 flex items-center gap-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-800 border-r border-slate-800 disabled:opacity-35 whitespace-nowrap"
+          className="h-full px-2.5 flex items-center gap-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 border-r border-slate-800 disabled:opacity-35 whitespace-nowrap"
         >
           <span>Start Here</span>
-          <kbd className="text-[9px] text-slate-400 bg-slate-900 px-1 rounded-[2px]">I</kbd>
+          <kbd className="text-[11px] text-slate-300 bg-slate-900 px-1 rounded-[2px]">I</kbd>
         </button>
 
         <button
           onClick={onSetClipEnd}
           disabled={disabled}
           title="Trim away everything AFTER the current frame — sets where your clip ends (O)"
-          className="h-full px-2.5 flex items-center gap-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-800 border-r border-slate-800 disabled:opacity-35 whitespace-nowrap"
+          className="h-full px-2.5 flex items-center gap-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 border-r border-slate-800 disabled:opacity-35 whitespace-nowrap"
         >
           <span>End Here</span>
-          <kbd className="text-[9px] text-slate-400 bg-slate-900 px-1 rounded-[2px]">O</kbd>
+          <kbd className="text-[11px] text-slate-300 bg-slate-900 px-1 rounded-[2px]">O</kbd>
         </button>
 
         <button
@@ -188,7 +196,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
               ? "Mark the start of a middle section you want to remove (C)"
               : "Finish cutting out the highlighted section between Cut Start and here (C)"
           }
-          className={`h-full px-3 flex items-center gap-1.5 text-[11px] font-semibold disabled:opacity-35 whitespace-nowrap transition-colors ${
+          className={`h-full px-3 flex items-center gap-1.5 text-xs font-semibold disabled:opacity-35 whitespace-nowrap transition-colors ${
             pendingCutStart === null
               ? "bg-rose-600/20 hover:bg-rose-600/35 text-rose-300"
               : "bg-rose-600 hover:bg-rose-500 text-white animate-pulse"
@@ -196,13 +204,14 @@ export const TransportBar: React.FC<TransportBarProps> = ({
         >
           <Scissors className="w-3.5 h-3.5" />
           <span>{pendingCutStart === null ? "Cut Start" : "Cut End"}</span>
-          <kbd className="text-[9px] opacity-80 bg-black/30 px-1 rounded-[2px]">C</kbd>
+          <kbd className="text-[11px] opacity-85 bg-black/30 px-1 rounded-[2px]">C</kbd>
         </button>
 
         {pendingCutStart !== null && (
           <button
             onClick={onCancelPendingCut}
             title="Cancel marking cut (Esc)"
+            aria-label="Cancel marking cut"
             className="h-full px-2 bg-rose-950 hover:bg-rose-900 text-rose-200 border-l border-rose-500/40 flex items-center"
           >
             <X className="w-3.5 h-3.5" />

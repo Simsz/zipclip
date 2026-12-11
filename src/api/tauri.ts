@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AppSettings,
   AudioTrackStream,
   EncoderInfo,
   ExportRequest,
@@ -31,15 +32,31 @@ export async function prepareAudio(mediaId: string): Promise<AudioTrackStream[]>
   return invoke("prepare_audio", { mediaId });
 }
 
-export async function remuxMediaForPreview(mediaId: string): Promise<string> {
-  return invoke("remux_media_for_preview", { mediaId });
+export async function remuxMediaForPreview(
+  mediaId: string,
+  forceTranscode = false
+): Promise<string> {
+  return invoke("remux_media_for_preview", { mediaId, forceTranscode });
+}
+
+export async function cancelMediaLoad(): Promise<void> {
+  return invoke("cancel_media_load");
+}
+
+export async function openDebugLog(): Promise<string> {
+  return invoke("open_debug_log");
 }
 
 export async function previewOutputFilename(
   sourcePath: string,
-  outputDir: string | null
+  outputDir: string | null,
+  customFileName?: string | null
 ): Promise<string> {
-  return invoke("preview_output_filename", { sourcePath, outputDir });
+  return invoke("preview_output_filename", {
+    sourcePath,
+    outputDir,
+    customFileName: customFileName ?? null,
+  });
 }
 
 export async function startExport(request: ExportRequest): Promise<ExportResult> {
@@ -52,6 +69,22 @@ export async function cancelExport(): Promise<void> {
 
 export async function revealInExplorer(path: string): Promise<void> {
   return invoke("reveal_in_explorer", { path });
+}
+
+export async function copyFileToClipboard(path: string): Promise<void> {
+  return invoke("copy_file_to_clipboard", { path });
+}
+
+export async function readImageDataUrl(path: string): Promise<string> {
+  return invoke("read_image_data_url", { path });
+}
+
+export async function getAppSettings(): Promise<AppSettings> {
+  return invoke("get_app_settings");
+}
+
+export async function saveAppSettings(settings: AppSettings): Promise<void> {
+  return invoke("save_app_settings", { settings });
 }
 
 export async function listGameConfigs(): Promise<GameConfig[]> {

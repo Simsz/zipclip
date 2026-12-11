@@ -79,5 +79,5 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: ZippyClip ${{ steps.meta.outputs.tag }}
-          generate_release_notes: true
+          body_path: RELEASE_NOTES.md
           files: release-assets/*

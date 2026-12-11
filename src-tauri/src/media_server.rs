@@ -70,7 +70,9 @@ async fn serve_media(
 ) -> Response {
     let path = {
         let reg = state.registry.read().await;
-        reg.items.get(&id).map(|m| m.path.clone())
+        reg.items
+            .get(&id)
+            .map(|m| m.preview_path.as_ref().unwrap_or(&m.path).clone())
     };
     match path {
         Some(p) => stream_file_with_range(p, &headers, None).await,

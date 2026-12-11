@@ -80,6 +80,8 @@ export interface DestRect {
   rotationDeg: number;
 }
 
+export type OverlayShape = "rect" | "circle" | "triangle" | "star";
+
 export interface VideoOverlayConfig {
   id: string;
   name: string;
@@ -91,6 +93,21 @@ export interface VideoOverlayConfig {
   borderRadius: number;
   opacity: number;
   lockAspect?: boolean;
+  shape?: OverlayShape;
+  shapeRotationDeg?: number;
+  feather?: number;
+}
+
+export interface ImageOverlay {
+  id: string;
+  name: string;
+  enabled: boolean;
+  dataUrl: string;
+  naturalWidth: number;
+  naturalHeight: number;
+  opacity: number;
+  lockAspect?: boolean;
+  dest: DestRect;
 }
 
 export interface TextOverlay {
@@ -132,6 +149,20 @@ export interface CutRange {
   transitionMs: number;
 }
 
+export interface AppSettings {
+  lastOpenDir: string | null;
+  lastExportDir: string | null;
+  lastWatermarkDir: string | null;
+}
+
+export interface MediaPrepProgress {
+  stage: string;
+  detail: string;
+  percent: number;
+  speed: string;
+  etaSec: number;
+}
+
 export interface CanvasPresetSpec {
   outWidth: number;
   outHeight: number;
@@ -169,6 +200,7 @@ export interface ExportResult {
 export interface ExportRequest {
   sourcePath: string;
   outputDir: string | null;
+  customFileName?: string | null;
   srcWidth: number;
   srcHeight: number;
   outWidth: number;
@@ -191,6 +223,7 @@ export type SelectedTarget =
   | { kind: "none" }
   | { kind: "base" }
   | { kind: "overlay"; id: string }
+  | { kind: "image"; id: string }
   | { kind: "text"; id: string };
 
 export const RESOLUTION_PRESETS: CanvasPreset[] = [

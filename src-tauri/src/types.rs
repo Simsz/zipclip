@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -83,6 +83,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_shape() -> String {
+    "rect".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoOverlayConfig {
@@ -97,6 +101,12 @@ pub struct VideoOverlayConfig {
     pub opacity: f64,
     #[serde(default = "default_true")]
     pub lock_aspect: bool,
+    #[serde(default = "default_shape")]
+    pub shape: String,
+    #[serde(default)]
+    pub shape_rotation_deg: f64,
+    #[serde(default)]
+    pub feather: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +162,8 @@ pub struct AudioTrackMix {
 pub struct ExportRequest {
     pub source_path: String,
     pub output_dir: Option<String>,
+    #[serde(default)]
+    pub custom_file_name: Option<String>,
     pub src_width: u32,
     pub src_height: u32,
     pub out_width: u32,
@@ -191,9 +203,28 @@ pub struct ExportResult {
     pub encoder_used: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaPrepProgress {
+    pub stage: String,
+    pub detail: String,
+    pub percent: f64,
+    pub speed: String,
+    pub eta_sec: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub last_open_dir: Option<String>,
+    pub last_export_dir: Option<String>,
+    pub last_watermark_dir: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RegisteredMedia {
     pub path: PathBuf,
+    pub preview_path: Option<PathBuf>,
     pub info: MediaInfo,
     pub audio_files: HashMap<usize, PathBuf>,
     pub thumbs: HashMap<usize, PathBuf>,
@@ -210,4 +241,67 @@ pub struct AppState {
     pub encoder: Arc<RwLock<Option<EncoderInfo>>>,
     pub export_cancel: Arc<AtomicBool>,
     pub export_child_pid: Arc<tokio::sync::Mutex<Option<u32>>>,
+    pub prep_cancel: Arc<AtomicBool>,
+    pub prep_child_pid: Arc<std::sync::Mutex<Option<u32>>>,
+    pub active_pids: Arc<std::sync::Mutex<HashSet<u32>>>,
+    pub thumb_sem: Arc<tokio::sync::Semaphore>,
+    pub base_thumb_gen: Arc<AtomicU64>,
+    pub zoom_thumb_gen: Arc<AtomicU64>,
+}
+
+impl AppState {
+    pub fn register_pid(&self, pid: u32) {
+        if let Ok(mut guard) = self.active_pids.lock() {
+            guard.insert(pid);
+        }
+    }
+
+    pub fn unregister_pid(&self, pid: u32) {
+        if let Ok(mut guard) = self.active_pids.lock() {
+            guard.remove(&pid);
+        }
+    }
+
+    pub fn kill_pid(pid: u32) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = std::process::Command::new("taskkill");
+            cmd.creation_flags(0x08000000);
+            let _ = cmd.args(["/PID", &pid.to_string(), "/F", "/T"]).output();
+        }
+    }
+
+    pub fn kill_prep_child(&self) {
+        self.prep_cancel.store(true, Ordering::SeqCst);
+        let pid_opt = if let Ok(mut guard) = self.prep_child_pid.lock() {
+            guard.take()
+        } else {
+            None
+        };
+        if let Some(pid) = pid_opt {
+            self.unregister_pid(pid);
+            Self::kill_pid(pid);
+        }
+    }
+
+    pub fn kill_all_children(&self) {
+        self.export_cancel.store(true, Ordering::SeqCst);
+        self.prep_cancel.store(true, Ordering::SeqCst);
+        self.base_thumb_gen.fetch_add(1, Ordering::SeqCst);
+        self.zoom_thumb_gen.fetch_add(1, Ordering::SeqCst);
+
+        if let Ok(mut guard) = self.prep_child_pid.lock() {
+            *guard = None;
+        }
+
+        let pids: Vec<u32> = if let Ok(mut guard) = self.active_pids.lock() {
+            guard.drain().collect()
+        } else {
+            Vec::new()
+        };
+        for pid in pids {
+            Self::kill_pid(pid);
+        }
+    }
 }

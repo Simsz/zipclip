@@ -1,4 +1,4 @@
-use crate::types::GameConfig;
+use crate::types::{AppSettings, GameConfig};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::Utc;
@@ -125,6 +125,57 @@ pub fn decode_share_code(code: &str) -> Result<GameConfig, String> {
     Ok(cfg)
 }
 
+pub fn get_settings_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.join("presets").is_dir() {
+                return dir.join("settings.json");
+            }
+        }
+    }
+    if let Some(proj) = ProjectDirs::from("com", "ZippyClip", "ZippyClip") {
+        let dir = proj.data_dir().to_path_buf();
+        let _ = std::fs::create_dir_all(&dir);
+        return dir.join("settings.json");
+    }
+    let fallback = std::env::temp_dir().join("ZippyClip");
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback.join("settings.json")
+}
+
+fn sanitize_existing_dir(opt: Option<String>) -> Option<String> {
+    opt.filter(|p| !p.trim().is_empty() && Path::new(p).is_dir())
+}
+
+pub fn load_app_settings_from_path(path: &Path) -> AppSettings {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return AppSettings::default();
+    };
+    let mut parsed = serde_json::from_str::<AppSettings>(&text).unwrap_or_default();
+    parsed.last_open_dir = sanitize_existing_dir(parsed.last_open_dir);
+    parsed.last_export_dir = sanitize_existing_dir(parsed.last_export_dir);
+    parsed.last_watermark_dir = sanitize_existing_dir(parsed.last_watermark_dir);
+    parsed
+}
+
+pub fn save_app_settings_to_path(path: &Path, settings: &AppSettings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create settings dir: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|e| format!("Failed to serialize settings: {e}"))?;
+    std::fs::write(path, json).map_err(|e| format!("Failed to write settings: {e}"))
+}
+
+pub fn load_app_settings() -> AppSettings {
+    load_app_settings_from_path(&get_settings_path())
+}
+
+pub fn save_app_settings(settings: &AppSettings) -> Result<(), String> {
+    save_app_settings_to_path(&get_settings_path(), settings)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +221,9 @@ mod tests {
                 border_radius: 4.0,
                 opacity: 0.95,
                 lock_aspect: true,
+                shape: "rect".to_string(),
+                shape_rotation_deg: 0.0,
+                feather: 0.0,
             }],
         }
     }
@@ -197,6 +251,36 @@ mod tests {
         assert_eq!(list[0].id, saved.id);
         delete_config_in_dir(&dir, &saved.id).expect("delete should succeed");
         assert!(list_configs_in_dir(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_settings_round_trip() {
+        let dir = std::env::temp_dir().join(format!("zippyclip_settings_test_{}", Uuid::new_v4()));
+        let open_dir = dir.join("clips");
+        let export_dir = dir.join("exports");
+        let wm_dir = dir.join("watermarks");
+        std::fs::create_dir_all(&open_dir).unwrap();
+        std::fs::create_dir_all(&export_dir).unwrap();
+        std::fs::create_dir_all(&wm_dir).unwrap();
+
+        let settings_path = dir.join("settings.json");
+        let settings = AppSettings {
+            last_open_dir: Some(open_dir.to_string_lossy().to_string()),
+            last_export_dir: Some(export_dir.to_string_lossy().to_string()),
+            last_watermark_dir: Some(wm_dir.to_string_lossy().to_string()),
+        };
+
+        save_app_settings_to_path(&settings_path, &settings).expect("save settings");
+        let loaded = load_app_settings_from_path(&settings_path);
+        assert_eq!(loaded, settings);
+
+        // Removing open_dir should gracefully sanitize it to None on load
+        std::fs::remove_dir_all(&open_dir).unwrap();
+        let reloaded = load_app_settings_from_path(&settings_path);
+        assert_eq!(reloaded.last_open_dir, None);
+        assert_eq!(reloaded.last_export_dir, settings.last_export_dir);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

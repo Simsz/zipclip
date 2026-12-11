@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Capability for the main ZippyClip window","local":true,"windows":["main"],"permissions":["core:default","dialog:default","core:webview:allow-internal-toggle-devtools"]}}
+{"default":{"identifier":"default","description":"Capability for the main ZippyClip window","local":true,"windows":["main"],"permissions":["core:default","dialog:default","core:window:allow-close","core:window:allow-destroy","core:webview:allow-internal-toggle-devtools"]}}

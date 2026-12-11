@@ -2,6 +2,7 @@ import type {
   AudioTrackState,
   BaseTransform,
   CutRange,
+  ImageOverlay,
   MediaInfo,
   TextOverlay,
   VideoOverlayConfig,
@@ -14,6 +15,7 @@ export function checkFastCopyEligible(params: {
   cuts: CutRange[];
   baseTransform: BaseTransform;
   overlays: VideoOverlayConfig[];
+  images?: ImageOverlay[];
   texts: TextOverlay[];
   audioTracks: AudioTrackState[];
   masterGain: number;
@@ -26,6 +28,7 @@ export function checkFastCopyEligible(params: {
     cuts,
     baseTransform,
     overlays,
+    images = [],
     texts,
     audioTracks,
     masterGain,
@@ -44,6 +47,7 @@ export function checkFastCopyEligible(params: {
     return false;
   }
   if (overlays.some((o) => o.enabled)) return false;
+  if (images.some((i) => i.enabled)) return false;
   if (texts.some((t) => t.enabled && t.text.trim().length > 0)) return false;
   if (Math.abs(masterGain - 1.0) > 0.01) return false;
   if (mixdownAudio && audioTracks.length > 1) return false;
@@ -55,6 +59,44 @@ export function checkFastCopyEligible(params: {
       return false;
     }
   }
+  return true;
+}
+
+export function checkSmartHybridEligible(params: {
+  media: MediaInfo | null;
+  outWidth: number;
+  outHeight: number;
+  cuts: CutRange[];
+  baseTransform: BaseTransform;
+  overlays: VideoOverlayConfig[];
+  images?: ImageOverlay[];
+  texts: TextOverlay[];
+}): boolean {
+  const {
+    media,
+    outWidth,
+    outHeight,
+    cuts,
+    baseTransform,
+    overlays,
+    images = [],
+    texts,
+  } = params;
+
+  if (!media) return false;
+  if (cuts.length === 0) return false;
+  if (outWidth !== media.width || outHeight !== media.height) return false;
+  if (
+    Math.abs(baseTransform.scaleX - 1) > 0.002 ||
+    Math.abs(baseTransform.scaleY - 1) > 0.002 ||
+    Math.abs(baseTransform.offsetX) > 0.002 ||
+    Math.abs(baseTransform.offsetY) > 0.002
+  ) {
+    return false;
+  }
+  if (overlays.some((o) => o.enabled)) return false;
+  if (images.some((i) => i.enabled)) return false;
+  if (texts.some((t) => t.enabled && t.text.trim().length > 0)) return false;
   return true;
 }
 

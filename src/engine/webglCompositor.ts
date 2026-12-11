@@ -1,4 +1,9 @@
-import type { BaseTransform, TransitionType, VideoOverlayConfig } from "../types/project";
+import type {
+  BaseTransform,
+  OverlayShape,
+  TransitionType,
+  VideoOverlayConfig,
+} from "../types/project";
 
 const QUAD_VS = `#version 300 es
 precision highp float;
@@ -16,7 +21,6 @@ out vec2 vLocalUv;
 
 void main() {
   vec2 p = aPos * uHalfSize;
-  // Rotate in pixel-aspect-corrected space so rotated boxes stay rectangular!
   p.x *= uAspect;
   float c = cos(uAngle);
   float s = sin(uAngle);
@@ -41,23 +45,117 @@ uniform float uOpacity;
 uniform float uBorderNormX;
 uniform float uBorderNormY;
 uniform vec3 uBorderColor;
+uniform int uShape; // 0=rect, 1=circle, 2=triangle, 3=star
+uniform float uShapeAngle;
+uniform float uFeather;
 
 out vec4 fragColor;
+
+float sdSeg(vec2 p, vec2 a, vec2 b) {
+  vec2 pa = p - a;
+  vec2 ba = b - a;
+  float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+  return length(pa - ba * h);
+}
+
+float sdTriangleUpright(vec2 p) {
+  // Note: vLocalUv.y=0 is bottom in WebGL quad, vLocalUv.y=1 is top -> flip Y to match screen space
+  vec2 v0 = vec2(0.0, -0.98);
+  vec2 v1 = vec2(0.98, 0.96);
+  vec2 v2 = vec2(-0.98, 0.96);
+  float d = min(min(sdSeg(p, v0, v1), sdSeg(p, v1, v2)), sdSeg(p, v2, v0));
+  float c0 = (v1.x - v0.x) * (p.y - v0.y) - (v1.y - v0.y) * (p.x - v0.x);
+  float c1 = (v2.x - v1.x) * (p.y - v1.y) - (v2.y - v1.y) * (p.x - v1.x);
+  float c2 = (v0.x - v2.x) * (p.y - v2.y) - (v0.y - v2.y) * (p.x - v2.x);
+  bool inside = (c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0) || (c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0);
+  return inside ? -d : d;
+}
+
+float sdStar5(vec2 p) {
+  float rOut = 0.98;
+  float rf = 0.42;
+  vec2 pts[10];
+  for (int i = 0; i < 10; i++) {
+    float ang = -1.57079632679 + float(i) * 0.62831853071;
+    float rad = (i % 2 == 0) ? rOut : rOut * rf;
+    pts[i] = vec2(rad * cos(ang), rad * sin(ang));
+  }
+  float d2 = 1e9;
+  float s = 1.0;
+  int j = 9;
+  for (int i = 0; i < 10; i++) {
+    vec2 a = pts[i];
+    vec2 b = pts[j];
+    vec2 e = b - a;
+    vec2 w = p - a;
+    float t = clamp(dot(w, e) / max(dot(e, e), 1e-6), 0.0, 1.0);
+    vec2 q = w - e * t;
+    d2 = min(d2, dot(q, q));
+    bool c1 = p.y >= a.y;
+    bool c2 = p.y < b.y;
+    bool c3 = e.x * w.y > e.y * w.x;
+    if ((c1 && c2 && c3) || (!c1 && !c2 && !c3)) {
+      s = -s;
+    }
+    j = i;
+  }
+  return s * sqrt(d2);
+}
 
 void main() {
   if (vUv.x < 0.0 || vUv.x > 1.0 || vUv.y < 0.0 || vUv.y > 1.0) {
     discard;
   }
   vec4 col = texture(uTex, vUv);
-  if (uBorderNormX > 0.0 || uBorderNormY > 0.0) {
-    bool onEdge = vLocalUv.x < uBorderNormX || vLocalUv.x > (1.0 - uBorderNormX)
-               || vLocalUv.y < uBorderNormY || vLocalUv.y > (1.0 - uBorderNormY);
-    if (onEdge) {
-      fragColor = vec4(uBorderColor, uOpacity);
-      return;
+
+  // Convert local UV to screen-oriented [-1, 1] (y=-1 top, y=+1 bottom)
+  vec2 p = vec2(vLocalUv.x * 2.0 - 1.0, (1.0 - vLocalUv.y) * 2.0 - 1.0);
+
+  if (uShape == 0 && uFeather <= 0.001 && abs(uShapeAngle) <= 0.001) {
+    if (uBorderNormX > 0.0 || uBorderNormY > 0.0) {
+      bool onEdge = vLocalUv.x < uBorderNormX || vLocalUv.x > (1.0 - uBorderNormX)
+                 || vLocalUv.y < uBorderNormY || vLocalUv.y > (1.0 - uBorderNormY);
+      if (onEdge) {
+        fragColor = vec4(uBorderColor, uOpacity);
+        return;
+      }
     }
+    fragColor = vec4(col.rgb, col.a * uOpacity);
+    return;
   }
-  fragColor = vec4(col.rgb, col.a * uOpacity);
+
+  float sc = cos(uShapeAngle);
+  float ss = sin(uShapeAngle);
+  vec2 sp = vec2(p.x * sc + p.y * ss, -p.x * ss + p.y * sc);
+
+  float sd;
+  if (uShape == 1) {
+    sd = length(sp) - 1.0;
+  } else if (uShape == 2) {
+    sd = sdTriangleUpright(sp);
+  } else if (uShape == 3) {
+    sd = sdStar5(sp);
+  } else {
+    sd = max(abs(sp.x), abs(sp.y)) - 1.0;
+  }
+
+  float f = clamp(uFeather, 0.0, 0.35);
+  float mask = (f > 0.001)
+    ? (1.0 - smoothstep(-f * 2.0, 0.0, sd))
+    : (1.0 - smoothstep(-0.014, 0.004, sd));
+
+  if (mask <= 0.002) {
+    discard;
+  }
+
+  vec3 rgb = col.rgb;
+  float bNorm = max(uBorderNormX, uBorderNormY) * 2.0;
+  if (bNorm > 0.001) {
+    float borderMix = smoothstep(-bNorm - 0.01, -bNorm + 0.005, sd);
+    rgb = mix(rgb, uBorderColor, clamp(borderMix, 0.0, 1.0));
+  }
+
+  fragColor = vec4(rgb, col.a * uOpacity * mask);
 }`;
 
 const FULL_VS = `#version 300 es
@@ -94,23 +192,19 @@ void main() {
   float p = clamp(uProgress, 0.0, 1.0);
 
   if (uType == 1) {
-    // fade_black
     if (p < 0.5) {
       fragColor = mix(outCol, vec4(0.0, 0.0, 0.0, 1.0), p * 2.0);
     } else {
       fragColor = mix(vec4(0.0, 0.0, 0.0, 1.0), inCol, (p - 0.5) * 2.0);
     }
   } else if (uType == 2) {
-    // crossfade
     fragColor = mix(outCol, inCol, p);
   } else if (uType == 3) {
-    // OG Pixely checkerboard dissolve (24x14 matching Rust matte)
     uint tx = uint(clamp(floor(vUv.x * 24.0), 0.0, 23.0));
     uint ty = uint(clamp(floor((1.0 - vUv.y) * 14.0), 0.0, 13.0));
     float th = tileHash(tx, ty) * 0.85 + 0.05;
     fragColor = (p >= th) ? inCol : outCol;
   } else if (uType == 4) {
-    // Glitch RGB chromatic slice
     float wave = sin(vUv.y * 42.0 + p * 30.0) * 0.02 * sin(p * 3.14159);
     vec2 uvA = vec2(clamp(vUv.x + wave, 0.0, 1.0), vUv.y);
     vec2 uvB = vec2(clamp(vUv.x - wave, 0.0, 1.0), vUv.y);
@@ -119,14 +213,12 @@ void main() {
     float b = mix(texture(uOutgoing, uvA - vec2(0.012, 0.0)).b, texture(uIncoming, uvB + vec2(0.012, 0.0)).b, p);
     fragColor = vec4(r, g, b, 1.0);
   } else if (uType == 5) {
-    // Whip Zoom
     float zOut = 1.0 + p * 0.35;
     float zIn = 1.35 - p * 0.35;
     vec2 cOut = (vUv - 0.5) / zOut + 0.5;
     vec2 cIn = (vUv - 0.5) / zIn + 0.5;
     fragColor = mix(texture(uOutgoing, clamp(cOut, 0.0, 1.0)), texture(uIncoming, clamp(cIn, 0.0, 1.0)), smoothstep(0.15, 0.85, p));
   } else if (uType == 6) {
-    // Slide Wipe
     float edge = smoothstep(p - 0.06, p + 0.06, vUv.x);
     fragColor = mix(inCol, outCol, edge);
   } else {
@@ -170,6 +262,13 @@ function hexToRgb(hex: string): [number, number, number] {
   return [1, 1, 1];
 }
 
+const SHAPE_INT: Record<OverlayShape, number> = {
+  rect: 0,
+  circle: 1,
+  triangle: 2,
+  star: 3,
+};
+
 export class WebGLCompositor {
   private gl: WebGL2RenderingContext;
   private layerProg: WebGLProgram;
@@ -184,6 +283,8 @@ export class WebGLCompositor {
   private fboW = 0;
   private fboH = 0;
   private hasVideoFrame = false;
+  private lastUploadedTime = -1;
+  private lastUploadedSrc = "";
 
   constructor(canvas: HTMLCanvasElement) {
     const gl = canvas.getContext("webgl2", {
@@ -200,7 +301,6 @@ export class WebGLCompositor {
     this.layerProg = linkProgram(gl, QUAD_VS, LAYER_FS);
     this.transProg = linkProgram(gl, FULL_VS, TRANSITION_FS);
 
-    // Unit centered quad [-1..1] with UVs [0..1]
     this.quadVao = this.createQuadVao(
       new Float32Array([
         -1, -1, 0, 0,
@@ -210,7 +310,6 @@ export class WebGLCompositor {
       ])
     );
 
-    // Fullscreen quad for FBO blit (bottom-up FBO texture coordinates)
     this.fullVao = this.createQuadVao(
       new Float32Array([
         -1, -1, 0, 0,
@@ -274,12 +373,24 @@ export class WebGLCompositor {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
-  uploadVideoFrame(video: HTMLVideoElement) {
-    if (video.readyState < 2 || video.videoWidth === 0) return;
+  uploadVideoFrameIfNeeded(video: HTMLVideoElement, force = false): boolean {
+    if (video.readyState < 2 || video.videoWidth === 0) return false;
+    const curSrc = video.currentSrc || video.src;
+    if (
+      !force &&
+      this.hasVideoFrame &&
+      curSrc === this.lastUploadedSrc &&
+      Math.abs(video.currentTime - this.lastUploadedTime) < 1e-5
+    ) {
+      return false;
+    }
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.videoTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
     this.hasVideoFrame = true;
+    this.lastUploadedTime = video.currentTime;
+    this.lastUploadedSrc = curSrc;
+    return true;
   }
 
   captureOutgoingFrame(
@@ -303,7 +414,11 @@ export class WebGLCompositor {
     const gl = this.gl;
     gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
     gl.viewport(0, 0, w, h);
-    gl.clearColor(0.0, 0.0, 0.0, 1.0);
+    if (targetFbo === null) {
+      gl.clearColor(0.125, 0.125, 0.125, 1.0); // #202020 dark grey preview canvas
+    } else {
+      gl.clearColor(0.0, 0.0, 0.0, 1.0);
+    }
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     if (!this.hasVideoFrame) return;
@@ -316,7 +431,7 @@ export class WebGLCompositor {
     gl.uniform1i(gl.getUniformLocation(this.layerProg, "uTex"), 0);
     gl.uniform1f(gl.getUniformLocation(this.layerProg, "uAspect"), aspect);
 
-    // 1. Base Video Layer (clipped by viewport when stretched/zoomed past bounds!)
+    // 1. Base Video Layer
     gl.uniform2f(
       gl.getUniformLocation(this.layerProg, "uCenter"),
       0.5 + base.offsetX,
@@ -332,6 +447,9 @@ export class WebGLCompositor {
     gl.uniform1f(gl.getUniformLocation(this.layerProg, "uOpacity"), 1.0);
     gl.uniform1f(gl.getUniformLocation(this.layerProg, "uBorderNormX"), 0);
     gl.uniform1f(gl.getUniformLocation(this.layerProg, "uBorderNormY"), 0);
+    gl.uniform1i(gl.getUniformLocation(this.layerProg, "uShape"), 0);
+    gl.uniform1f(gl.getUniformLocation(this.layerProg, "uShapeAngle"), 0);
+    gl.uniform1f(gl.getUniformLocation(this.layerProg, "uFeather"), 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
     // 2. HUD Zoom Overlays
@@ -340,6 +458,8 @@ export class WebGLCompositor {
       const [br, bg, bb] = hexToRgb(ov.borderColor);
       const ovPxW = Math.max(ov.dest.w * w, 4);
       const ovPxH = Math.max(ov.dest.h * h, 4);
+      const shapeId = SHAPE_INT[ov.shape ?? "rect"] ?? 0;
+      const feather = ov.feather ?? 0;
 
       gl.uniform2f(
         gl.getUniformLocation(this.layerProg, "uCenter"),
@@ -372,6 +492,12 @@ export class WebGLCompositor {
         ov.borderWidth > 0 ? ov.borderWidth / ovPxH : 0
       );
       gl.uniform3f(gl.getUniformLocation(this.layerProg, "uBorderColor"), br, bg, bb);
+      gl.uniform1i(gl.getUniformLocation(this.layerProg, "uShape"), shapeId);
+      gl.uniform1f(
+        gl.getUniformLocation(this.layerProg, "uShapeAngle"),
+        ((ov.shapeRotationDeg ?? 0) * Math.PI) / 180
+      );
+      gl.uniform1f(gl.getUniformLocation(this.layerProg, "uFeather"), feather);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
 
@@ -393,7 +519,6 @@ export class WebGLCompositor {
       activeTransition.progress > 0 &&
       activeTransition.progress < 1
     ) {
-      // Render current incoming scene into incomingFbo, then composite transition to screen
       this.renderSceneToTarget(this.incomingFbo, canvasW, canvasH, base, overlays);
 
       const gl = this.gl;
@@ -433,6 +558,10 @@ export class WebGLCompositor {
     } else {
       this.renderSceneToTarget(null, canvasW, canvasH, base, overlays);
     }
+  }
+
+  isContextLost(): boolean {
+    return this.gl.isContextLost();
   }
 
   dispose() {

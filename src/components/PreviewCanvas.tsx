@@ -1,10 +1,13 @@
-import React, { useEffect, useRef, useState } from "react";
-import { Check, Crop, Film, Lock, RotateCcw, Upload, X } from "lucide-react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Check, Crop, Film, Lock, RotateCcw, Upload, X, ZoomIn, ZoomOut } from "lucide-react";
+import gooseLoaderUrl from "../assets/goose-loader.webp";
 import { WebGLCompositor } from "../engine/webglCompositor";
-import { renderTextOverlays } from "../engine/textRenderer";
+import { renderOverlayCanvas2D } from "../engine/textRenderer";
 import type {
   BaseTransform,
+  ImageOverlay,
   MediaInfo,
+  MediaPrepProgress,
   NormRect,
   SelectedTarget,
   TextOverlay,
@@ -15,12 +18,15 @@ import type {
 interface PreviewCanvasProps {
   media: MediaInfo | null;
   videoRef: React.RefObject<HTMLVideoElement | null>;
+  isPlaying: boolean;
   outWidth: number;
   outHeight: number;
   baseTransform: BaseTransform;
   onChangeBaseTransform: (bt: BaseTransform) => void;
   overlays: VideoOverlayConfig[];
   onChangeOverlays: (next: VideoOverlayConfig[]) => void;
+  images: ImageOverlay[];
+  onChangeImages: (next: ImageOverlay[]) => void;
   texts: TextOverlay[];
   onChangeTexts: (next: TextOverlay[]) => void;
   selected: SelectedTarget;
@@ -35,8 +41,11 @@ interface PreviewCanvasProps {
   compositorRef: React.MutableRefObject<WebGLCompositor | null>;
   isDraggingFile: boolean;
   isLoadingMedia: boolean;
+  mediaPrepProgress: MediaPrepProgress | null;
+  onCancelMediaLoad: () => void;
   actionFlash: { id: number; label: string } | null;
   onOpenFileDialog: () => void;
+  onOpenContextMenu: (x: number, y: number, target: SelectedTarget) => void;
 }
 
 type DragHandle =
@@ -52,24 +61,57 @@ type DragHandle =
   | "rotate";
 
 interface ActiveBox {
-  kind: "base" | "overlay" | "text";
+  kind: "base" | "overlay" | "image" | "text";
   id?: string;
-  cx: number; // px in canvas
+  cx: number;
   cy: number;
   w: number;
   h: number;
   rotDeg: number;
+  label?: string;
+}
+
+const LOADING_SLOGANS = [
+  "Zipping frames into formation...",
+  "Honking at the codec until it cooperates...",
+  "Herding keyframes into a neat line...",
+  "Convincing FFmpeg to move at goose speed...",
+  "Negotiating with container headers...",
+  "Unpacking pixels without spilling any...",
+  "Teaching a goose to scrub 60fps...",
+  "Warming up the NVENC engines...",
+  "Squeezing 4K through a very polite straw...",
+  "Checking if your SSD cache is awake...",
+];
+
+function formatPrepSpeed(raw: string): string {
+  const n = Number(raw.trim().replace(/x$/i, ""));
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n >= 100) return `${Math.round(n)}x`;
+  if (n >= 10) return `${n.toFixed(1)}x`;
+  return `${n.toFixed(2)}x`;
+}
+
+function getPrepMetricsText(progress: MediaPrepProgress): string {
+  const parts: string[] = [];
+  const speed = formatPrepSpeed(progress.speed);
+  if (speed) parts.push(speed);
+  if (progress.etaSec >= 1) parts.push(`ETA ${Math.ceil(progress.etaSec)}s`);
+  return parts.join(" • ");
 }
 
 export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
   media,
   videoRef,
+  isPlaying,
   outWidth,
   outHeight,
   baseTransform,
   onChangeBaseTransform,
   overlays,
   onChangeOverlays,
+  images,
+  onChangeImages,
   texts,
   onChangeTexts,
   selected,
@@ -81,21 +123,39 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
   compositorRef,
   isDraggingFile,
   isLoadingMedia,
+  mediaPrepProgress,
+  onCancelMediaLoad,
   actionFlash,
   onOpenFileDialog,
+  onOpenContextMenu,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const glCanvasRef = useRef<HTMLCanvasElement>(null);
-  const textCanvasRef = useRef<HTMLCanvasElement>(null);
+  const overlay2DCanvasRef = useRef<HTMLCanvasElement>(null);
   const cropCanvasRef = useRef<HTMLCanvasElement>(null);
 
-  const [displaySize, setDisplaySize] = useState({ w: 960, h: 540 });
+  const [containerBox, setContainerBox] = useState({ w: 960, h: 540 });
+  const [canvasZoom, setCanvasZoom] = useState(1.0);
   const [snapGuides, setSnapGuides] = useState<{ xs: number[]; ys: number[] }>({
     xs: [],
     ys: [],
   });
+  const [hoveredTarget, setHoveredTarget] = useState<SelectedTarget>({ kind: "none" });
+  const [showHudBadge, setShowHudBadge] = useState(false);
+  const [sloganIdx, setSloganIdx] = useState(0);
+  const hudTimerRef = useRef<number | null>(null);
 
-  // Crop picker rect (normalized 0..1 on full source frame)
+  // Rotate quirky Zip loading slogans while indexing/remuxing
+  useEffect(() => {
+    if (!isLoadingMedia) return;
+    setSloganIdx(Math.floor(Math.random() * LOADING_SLOGANS.length));
+    const timer = window.setInterval(() => {
+      setSloganIdx((i) => (i + 1) % LOADING_SLOGANS.length);
+    }, 3200);
+    return () => window.clearInterval(timer);
+  }, [isLoadingMedia]);
+
+  // Crop picker rect (normalized 0..1 on full uncropped source frame)
   const [cropRect, setCropRect] = useState<NormRect>({
     x: 0.05,
     y: 0.72,
@@ -116,88 +176,128 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
     }
   }, [cropPickerMode, overlays]);
 
+  // Reset canvas zoom when loading a new clip
+  useEffect(() => {
+    setCanvasZoom(1.0);
+  }, [media?.mediaId]);
+
   const hasMedia = Boolean(media);
 
-  // Measure container to keep canvas crisp & centered
+  // Measure outer workspace container
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const updateSize = () => {
       const rect = el.getBoundingClientRect();
       if (!rect || rect.width <= 0 || rect.height <= 0) return;
-      const padW = Math.max(240, rect.width - 48);
-      const padH = Math.max(180, rect.height - 40);
-      const targetAspect = outWidth / Math.max(outHeight, 1);
+      setContainerBox({ w: rect.width, h: rect.height });
+    };
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [hasMedia]);
+
+  // Base fit size for output canvas & unstretched source crop picker
+  const fitDimensions = useCallback(
+    (aspectW: number, aspectH: number, scale = 1.0) => {
+      const padW = Math.max(240, containerBox.w - 64);
+      const padH = Math.max(180, containerBox.h - 56);
+      const targetAspect = aspectW / Math.max(aspectH, 1);
       let w = padW;
       let h = w / targetAspect;
       if (h > padH) {
         h = padH;
         w = h * targetAspect;
       }
-      setDisplaySize({
-        w: Math.max(160, Math.round(w)),
-        h: Math.max(90, Math.round(h)),
-      });
-    };
-    updateSize();
-    const ro = new ResizeObserver(updateSize);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [hasMedia, outWidth, outHeight]);
+      return {
+        w: Math.max(120, Math.round(w * scale)),
+        h: Math.max(80, Math.round(h * scale)),
+      };
+    },
+    [containerBox]
+  );
 
-  // Initialize WebGL2 compositor once canvas mounts (when media is loaded)
-  useEffect(() => {
-    if (!hasMedia) return;
-    const canvas = glCanvasRef.current;
-    if (!canvas) return;
-    const comp = new WebGLCompositor(canvas);
-    compositorRef.current = comp;
-    return () => {
-      comp.dispose();
-      compositorRef.current = null;
-    };
-  }, [hasMedia, compositorRef]);
+  const stageSize = fitDimensions(outWidth, outHeight, canvasZoom);
+  const cropStageSize = fitDimensions(
+    media?.width ?? 1920,
+    media?.height ?? 1080,
+    1.0
+  );
 
-  // Keep latest props in refs for smooth 60fps rAF loop
+  // Demand-driven rendering: zero idle CPU/GPU when paused & clean
+  const dirtyRef = useRef(true);
+  const rafActiveRef = useRef(false);
+  const rafIdRef = useRef(0);
+
   const renderStateRef = useRef({
     baseTransform,
     overlays,
+    images,
     texts,
-    displaySize,
+    stageSize,
+    cropStageSize,
     cropPickerActive: cropPickerMode.active,
+    isPlaying,
   });
   renderStateRef.current = {
     baseTransform,
     overlays,
+    images,
     texts,
-    displaySize,
+    stageSize,
+    cropStageSize,
     cropPickerActive: cropPickerMode.active,
+    isPlaying,
   };
 
-  // Continuous 60fps WebGL2 + Text2D render loop
-  useEffect(() => {
-    let rafId = 0;
+  const kickRender = useCallback(() => {
+    dirtyRef.current = true;
+    if (rafActiveRef.current || document.hidden) return;
+    rafActiveRef.current = true;
+
     const tick = () => {
+      if (document.hidden) {
+        rafActiveRef.current = false;
+        return;
+      }
       const video = videoRef.current;
       const comp = compositorRef.current;
       const st = renderStateRef.current;
 
-      if (video && comp && video.readyState >= 2) {
-        comp.uploadVideoFrame(video);
+      const uploaded =
+        video && comp ? comp.uploadVideoFrameIfNeeded(video) : false;
+
+      if (
+        comp &&
+        video &&
+        video.readyState >= 2 &&
+        (uploaded || dirtyRef.current || st.isPlaying || activeTransitionRef.current)
+      ) {
         comp.render(
-          st.displaySize.w,
-          st.displaySize.h,
+          st.stageSize.w,
+          st.stageSize.h,
           st.baseTransform,
           st.overlays,
           activeTransitionRef.current
         );
       }
 
-      const txtCanvas = textCanvasRef.current;
-      if (txtCanvas) {
-        const ctx = txtCanvas.getContext("2d");
+      const canvas2d = overlay2DCanvasRef.current;
+      if (canvas2d && (dirtyRef.current || st.isPlaying || uploaded)) {
+        const ctx = canvas2d.getContext("2d");
         if (ctx) {
-          renderTextOverlays(ctx, st.displaySize.w, st.displaySize.h, st.texts);
+          renderOverlayCanvas2D(
+            ctx,
+            st.stageSize.w,
+            st.stageSize.h,
+            st.texts,
+            st.images,
+            () => {
+              dirtyRef.current = true;
+              kickRender();
+            }
+          );
         }
       }
 
@@ -210,16 +310,159 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
         }
       }
 
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [videoRef, compositorRef, activeTransitionRef]);
+      dirtyRef.current = false;
 
-  // Compute active selected box in display pixel coordinates
-  const getActiveBox = (): ActiveBox | null => {
-    const { w, h } = displaySize;
-    if (selected.kind === "base") {
+      const shouldContinue =
+        st.isPlaying || activeTransitionRef.current !== null;
+
+      if (shouldContinue) {
+        rafIdRef.current = requestAnimationFrame(tick);
+      } else {
+        rafActiveRef.current = false;
+      }
+    };
+
+    rafIdRef.current = requestAnimationFrame(tick);
+  }, [activeTransitionRef, compositorRef, videoRef]);
+
+  // Initialize WebGL2 compositor once canvas mounts, and recover cleanly on GPU context loss/restore
+  useEffect(() => {
+    if (!hasMedia) return;
+    const canvas = glCanvasRef.current;
+    if (!canvas) return;
+
+    const initCompositor = () => {
+      if (compositorRef.current) {
+        try {
+          compositorRef.current.dispose();
+        } catch {
+          // ignore if context was already lost
+        }
+      }
+      const comp = new WebGLCompositor(canvas);
+      compositorRef.current = comp;
+      const v = videoRef.current;
+      if (v && v.readyState >= 2) {
+        comp.uploadVideoFrameIfNeeded(v, true);
+      }
+      kickRender();
+    };
+
+    initCompositor();
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      cancelAnimationFrame(rafIdRef.current);
+      rafActiveRef.current = false;
+    };
+
+    const onContextRestored = () => {
+      initCompositor();
+    };
+
+    canvas.addEventListener("webglcontextlost", onContextLost);
+    canvas.addEventListener("webglcontextrestored", onContextRestored);
+
+    return () => {
+      canvas.removeEventListener("webglcontextlost", onContextLost);
+      canvas.removeEventListener("webglcontextrestored", onContextRestored);
+      cancelAnimationFrame(rafIdRef.current);
+      rafActiveRef.current = false;
+      if (compositorRef.current) {
+        try {
+          compositorRef.current.dispose();
+        } catch {
+          // ignore
+        }
+        compositorRef.current = null;
+      }
+    };
+  }, [hasMedia, compositorRef, kickRender, videoRef]);
+
+  // Re-render on any state or video frame change
+  useEffect(() => {
+    kickRender();
+  }, [
+    baseTransform,
+    overlays,
+    images,
+    texts,
+    stageSize.w,
+    stageSize.h,
+    cropPickerMode.active,
+    cropStageSize.w,
+    cropStageSize.h,
+    isPlaying,
+    kickRender,
+  ]);
+
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    const forceUploadAndRender = () => {
+      const canvas = glCanvasRef.current;
+      if (
+        canvas &&
+        hasMedia &&
+        (!compositorRef.current || compositorRef.current.isContextLost())
+      ) {
+        try {
+          compositorRef.current?.dispose();
+        } catch {
+          // ignore
+        }
+        try {
+          compositorRef.current = new WebGLCompositor(canvas);
+        } catch {
+          // Wait for webglcontextrestored if GPU is still resetting
+        }
+      }
+      if (compositorRef.current && !compositorRef.current.isContextLost() && v.readyState >= 2) {
+        compositorRef.current.uploadVideoFrameIfNeeded(v, true);
+      }
+      kickRender();
+    };
+    const onVisOrFocus = () => {
+      if (!document.hidden) {
+        forceUploadAndRender();
+      }
+    };
+    v.addEventListener("seeked", forceUploadAndRender);
+    v.addEventListener("loadeddata", forceUploadAndRender);
+    v.addEventListener("canplay", forceUploadAndRender);
+    document.addEventListener("visibilitychange", onVisOrFocus);
+    window.addEventListener("focus", onVisOrFocus);
+    return () => {
+      v.removeEventListener("seeked", forceUploadAndRender);
+      v.removeEventListener("loadeddata", forceUploadAndRender);
+      v.removeEventListener("canplay", forceUploadAndRender);
+      document.removeEventListener("visibilitychange", onVisOrFocus);
+      window.removeEventListener("focus", onVisOrFocus);
+    };
+  }, [hasMedia, videoRef, compositorRef, kickRender]);
+
+  // Auto-hide resolution badge when idle > 3.5s or mouse leaves canvas
+  const bumpHudBadge = useCallback(() => {
+    setShowHudBadge(true);
+    if (hudTimerRef.current !== null) {
+      window.clearTimeout(hudTimerRef.current);
+    }
+    hudTimerRef.current = window.setTimeout(() => {
+      setShowHudBadge(false);
+    }, 3500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (hudTimerRef.current !== null) {
+        window.clearTimeout(hudTimerRef.current);
+      }
+    };
+  }, []);
+
+  const getBoxForTarget = (target: SelectedTarget): ActiveBox | null => {
+    const { w, h } = stageSize;
+    if (target.kind === "base") {
       return {
         kind: "base",
         cx: (0.5 + baseTransform.offsetX) * w,
@@ -227,10 +470,11 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
         w: baseTransform.scaleX * w,
         h: baseTransform.scaleY * h,
         rotDeg: 0,
+        label: "Base Video",
       };
     }
-    if (selected.kind === "overlay") {
-      const ov = overlays.find((o) => o.id === selected.id);
+    if (target.kind === "overlay") {
+      const ov = overlays.find((o) => o.id === target.id);
       if (!ov) return null;
       return {
         kind: "overlay",
@@ -240,10 +484,25 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
         w: ov.dest.w * w,
         h: ov.dest.h * h,
         rotDeg: ov.dest.rotationDeg,
+        label: ov.name,
       };
     }
-    if (selected.kind === "text") {
-      const tx = texts.find((t) => t.id === selected.id);
+    if (target.kind === "image") {
+      const im = images.find((i) => i.id === target.id);
+      if (!im) return null;
+      return {
+        kind: "image",
+        id: im.id,
+        cx: im.dest.x * w,
+        cy: im.dest.y * h,
+        w: im.dest.w * w,
+        h: im.dest.h * h,
+        rotDeg: im.dest.rotationDeg,
+        label: im.name,
+      };
+    }
+    if (target.kind === "text") {
+      const tx = texts.find((t) => t.id === target.id);
       if (!tx) return null;
       return {
         kind: "text",
@@ -253,14 +512,15 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
         w: tx.dest.w * w,
         h: tx.dest.h * h,
         rotDeg: tx.dest.rotationDeg,
+        label: tx.name,
       };
     }
     return null;
   };
 
-  // Hit test overlays & text on canvas click (reverse z-order: texts on top of overlays)
+  // Hit test overlays/watermarks/texts in reverse z-order (text > watermark > HUD overlay)
   const hitTestPoint = (px: number, py: number): SelectedTarget => {
-    const { w, h } = displaySize;
+    const { w, h } = stageSize;
     const hitRotatedBox = (
       cxNorm: number,
       cyNorm: number,
@@ -288,6 +548,13 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
         return { kind: "text", id: t.id };
       }
     }
+    for (let i = images.length - 1; i >= 0; i--) {
+      const im = images[i];
+      if (!im.enabled) continue;
+      if (hitRotatedBox(im.dest.x, im.dest.y, im.dest.w, im.dest.h, im.dest.rotationDeg)) {
+        return { kind: "image", id: im.id };
+      }
+    }
     for (let i = overlays.length - 1; i >= 0; i--) {
       const ov = overlays[i];
       if (!ov.enabled) continue;
@@ -307,6 +574,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
   const didDragRef = useRef(false);
 
   const startGizmoDrag = (e: React.PointerEvent, handle: DragHandle, box: ActiveBox) => {
+    if (e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -319,8 +587,11 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
     };
   };
 
-  const getSnapTargets = (excludeKind: "base" | "overlay" | "text", excludeId?: string) => {
-    const { w, h } = displaySize;
+  const getSnapTargets = (
+    excludeKind: "base" | "overlay" | "image" | "text",
+    excludeId?: string
+  ) => {
+    const { w, h } = stageSize;
     const xs: number[] = [0, w / 2, w];
     const ys: number[] = [0, h / 2, h];
 
@@ -348,6 +619,11 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
       if (excludeKind === "overlay" && o.id === excludeId) continue;
       addAabb(o.dest.x * w, o.dest.y * h, o.dest.w * w, o.dest.h * h, o.dest.rotationDeg);
     }
+    for (const im of images) {
+      if (!im.enabled) continue;
+      if (excludeKind === "image" && im.id === excludeId) continue;
+      addAabb(im.dest.x * w, im.dest.y * h, im.dest.w * w, im.dest.h * h, im.dest.rotationDeg);
+    }
     for (const t of texts) {
       if (!t.enabled) continue;
       if (excludeKind === "text" && t.id === excludeId) continue;
@@ -365,7 +641,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
     ) {
       didDragRef.current = true;
     }
-    const { w, h } = displaySize;
+    const { w, h } = stageSize;
     const dx = e.clientX - drag.startX;
     const dy = e.clientY - drag.startY;
     const b = drag.box;
@@ -435,7 +711,6 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
       }
       setSnapGuides({ xs: [], ys: [] });
     } else {
-      // Transform pointer delta into local rotated space so edge/corner handles feel rock solid!
       const rad = (-b.rotDeg * Math.PI) / 180;
       const ldx = dx * Math.cos(rad) - dy * Math.sin(rad);
       const ldy = dx * Math.sin(rad) + dy * Math.cos(rad);
@@ -460,6 +735,9 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
       if (b.kind === "overlay" && b.id) {
         const ov = overlays.find((o) => o.id === b.id);
         lockAspect = (ov?.lockAspect !== false) !== e.shiftKey;
+      } else if (b.kind === "image" && b.id) {
+        const im = images.find((i) => i.id === b.id);
+        lockAspect = (im?.lockAspect !== false) !== e.shiftKey;
       } else if (b.kind === "base") {
         lockAspect = isCorner && !e.shiftKey;
       } else {
@@ -536,7 +814,6 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
 
       setSnapGuides({ xs: activeXs, ys: activeYs });
 
-      // Keep opposite edge anchored
       const shiftLocalX = (hasE ? 1 : hasW ? -1 : 0) * ((newW - b.w) / 2);
       const shiftLocalY = (hasS ? 1 : hasN ? -1 : 0) * ((newH - b.h) / 2);
       const fwdRad = (b.rotDeg * Math.PI) / 180;
@@ -568,6 +845,23 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
             : o
         )
       );
+    } else if (b.kind === "image" && b.id) {
+      onChangeImages(
+        images.map((im) =>
+          im.id === b.id
+            ? {
+                ...im,
+                dest: {
+                  x: newCx / w,
+                  y: newCy / h,
+                  w: newW / w,
+                  h: newH / h,
+                  rotationDeg: newRot,
+                },
+              }
+            : im
+        )
+      );
     } else if (b.kind === "text" && b.id) {
       onChangeTexts(
         texts.map((t) =>
@@ -593,7 +887,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
     setSnapGuides({ xs: [], ys: [] });
   };
 
-  // Crop picker dragging
+  // Crop picker dragging (on unstretched source frame)
   const cropDragRef = useRef<{
     mode: "move" | "nw" | "ne" | "sw" | "se" | "new";
     startX: number;
@@ -675,23 +969,50 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
     }
   };
 
-  const activeBox = getActiveBox();
+  const activeBox = getBoxForTarget(selected);
+  const hoverBox =
+    hoveredTarget.kind !== "none" &&
+    !(
+      hoveredTarget.kind === selected.kind &&
+      ("id" in hoveredTarget ? hoveredTarget.id : undefined) ===
+        ("id" in selected ? selected.id : undefined)
+    )
+      ? getBoxForTarget(hoveredTarget)
+      : null;
 
   return (
-    <div
-      ref={containerRef}
-      onClick={() => {
-        if (didDragRef.current) {
-          didDragRef.current = false;
-          return;
-        }
-        // Base canvas stays unlocked until explicitly confirmed & locked
-        if (selected.kind !== "base") {
-          onSelect({ kind: "none" });
-        }
-      }}
-      className="relative flex-1 bg-[#080a0f] flex items-center justify-center overflow-hidden select-none"
-    >
+    <div className="relative flex-1 min-h-0 flex bg-[#282C34] select-none">
+      <div
+        ref={containerRef}
+        onClick={() => {
+          if (didDragRef.current) {
+            didDragRef.current = false;
+            return;
+          }
+          if (selected.kind !== "base") {
+            onSelect({ kind: "none" });
+          }
+        }}
+        onContextMenu={(e) => {
+          if (!media) return;
+          e.preventDefault();
+          e.stopPropagation();
+          onOpenContextMenu(e.clientX, e.clientY, { kind: "none" });
+        }}
+        onWheel={(e) => {
+          if (media && (e.ctrlKey || e.metaKey)) {
+            e.preventDefault();
+            const next = canvasZoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15);
+            setCanvasZoom(Math.max(0.25, Math.min(2.0, Math.round(next * 20) / 20)));
+          }
+        }}
+        onMouseMove={bumpHudBadge}
+        onMouseLeave={() => {
+          setShowHudBadge(false);
+          setHoveredTarget({ kind: "none" });
+        }}
+        className="relative flex-1 flex items-center justify-center overflow-auto"
+      >
       {/* Empty State / Dropzone */}
       {!media && (
         <div
@@ -699,34 +1020,76 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
             e.stopPropagation();
             onOpenFileDialog();
           }}
-          className="cursor-pointer group flex flex-col items-center justify-center gap-4 p-10 rounded-2xl border-2 border-dashed border-slate-700/80 hover:border-indigo-500/80 bg-[#0f131d]/70 hover:bg-[#121726] transition-all max-w-lg text-center"
+          className="cursor-pointer group flex flex-col items-center justify-center gap-4 p-10 rounded-[2px] border-2 border-dashed border-slate-700/80 hover:border-indigo-500/80 bg-[#0f131d]/70 hover:bg-[#121726] transition-all max-w-lg text-center"
         >
-          <div className="w-16 h-16 rounded-2xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center group-hover:scale-105 transition-transform">
+          <div className="w-16 h-16 rounded-[2px] bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center group-hover:scale-105 transition-transform">
             <Film className="w-8 h-8 text-indigo-400" />
           </div>
           <div>
             <h2 className="text-lg font-semibold text-white">
-              Drop a 4–6 GB Clip Anywhere
+              Drop a Clip Anywhere
             </h2>
             <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
-              Instant byte-range playback without waiting to load into RAM.
+              Instant playback without waiting to load into RAM.
               <br />
               Supports MP4, MKV, MOV, WebM & multi-track OBS recordings.
             </p>
           </div>
-          <span className="px-4 py-2 rounded-lg bg-indigo-600 group-hover:bg-indigo-500 text-xs font-semibold text-white shadow-lg shadow-indigo-600/20">
+          <span className="px-4 py-2 rounded-[2px] bg-indigo-600 group-hover:bg-indigo-500 text-xs font-semibold text-white shadow-lg shadow-indigo-600/20">
             Browse Video File
           </span>
         </div>
       )}
 
-      {/* Instant Loading Pulse while probing multi-GB file */}
+      {/* Live Clip Indexing / Remux Progress + Goose Loader + Cancel */}
       {isLoadingMedia && (
-        <div className="absolute inset-0 z-40 bg-black/65 backdrop-blur-xs flex flex-col items-center justify-center gap-3 pointer-events-none">
-          <div className="w-9 h-9 rounded-full border-2 border-indigo-400 border-t-transparent animate-spin" />
-          <p className="text-xs font-semibold text-indigo-200 tracking-wide">
-            Indexing clip & GPU pipeline...
-          </p>
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Loading clip"
+          onClick={(e) => e.stopPropagation()}
+          className="absolute inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md bg-[#11151f] border border-slate-700 rounded-[2px] shadow-2xl p-4 space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <img
+                  src={gooseLoaderUrl}
+                  alt="ZippyClip goose loading"
+                  draggable={false}
+                  className="w-16 h-16 object-contain shrink-0 select-none"
+                />
+                <div className="min-w-0 space-y-0.5">
+                  <div className="text-sm font-semibold text-white truncate">
+                    {LOADING_SLOGANS[sloganIdx]}
+                  </div>
+                  <div className="text-xs text-slate-300 truncate">
+                    {mediaPrepProgress?.detail || "Indexing clip & GPU pipeline..."}
+                  </div>
+                </div>
+              </div>
+              <button
+                onClick={onCancelMediaLoad}
+                className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white rounded-[2px] shrink-0"
+              >
+                Cancel
+              </button>
+            </div>
+            {mediaPrepProgress && mediaPrepProgress.percent > 0 && (
+              <div className="space-y-1.5">
+                <div className="h-1.5 bg-slate-800 overflow-hidden">
+                  <div
+                    style={{ width: `${Math.min(100, mediaPrepProgress.percent)}%` }}
+                    className="h-full bg-indigo-500 transition-[width] duration-150"
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[11px] font-mono text-slate-300 tabular-nums">
+                  <span>{mediaPrepProgress.percent.toFixed(1)}%</span>
+                  <span>{getPrepMetricsText(mediaPrepProgress)}</span>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -734,7 +1097,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
       {actionFlash && (
         <div
           key={actionFlash.id}
-          className="zc-hud-flash absolute left-1/2 top-1/2 z-40 px-4 py-2 rounded-full bg-black/80 border border-white/15 backdrop-blur-md text-xs font-semibold text-white shadow-2xl pointer-events-none"
+          className="zc-hud-flash absolute left-1/2 top-1/2 z-40 px-4 py-2 rounded-[2px] bg-black/85 border border-white/20 backdrop-blur-md text-xs font-semibold text-white shadow-2xl pointer-events-none"
         >
           {actionFlash.label}
         </div>
@@ -748,11 +1111,11 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
         </div>
       )}
 
-      {/* Main Preview Stage */}
+      {/* Main Preview Stage (never unmount while Crop Picker is open so WebGL2 context stays alive!) */}
       {media && (
         <div
-          style={{ width: displaySize.w, height: displaySize.h }}
-          className="relative shadow-2xl shadow-black/80 ring-1 ring-slate-700/80 bg-black"
+          style={{ width: stageSize.w, height: stageSize.h }}
+          className="relative shadow-2xl shadow-black/75 ring-1 ring-slate-500/70 bg-[#202020] shrink-0"
           onClick={(e) => {
             e.stopPropagation();
             if (didDragRef.current) {
@@ -769,33 +1132,48 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
           }}
           onDoubleClick={(e) => {
             e.stopPropagation();
-            if (cropPickerMode.active) return;
             const rect = e.currentTarget.getBoundingClientRect();
             const hit = hitTestPoint(e.clientX - rect.left, e.clientY - rect.top);
             if (hit.kind === "none") {
               onSelect({ kind: "base" });
             }
           }}
+          onMouseMove={(e) => {
+            bumpHudBadge();
+            if (dragRef.current) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const hit = hitTestPoint(e.clientX - rect.left, e.clientY - rect.top);
+            setHoveredTarget(hit);
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const rect = e.currentTarget.getBoundingClientRect();
+            const hit = hitTestPoint(e.clientX - rect.left, e.clientY - rect.top);
+            const target: SelectedTarget = hit.kind !== "none" ? hit : { kind: "base" };
+            onSelect(target);
+            onOpenContextMenu(e.clientX, e.clientY, target);
+          }}
         >
           <canvas
             ref={glCanvasRef}
-            width={displaySize.w}
-            height={displaySize.h}
+            width={stageSize.w}
+            height={stageSize.h}
             className="block w-full h-full"
           />
           <canvas
-            ref={textCanvasRef}
-            width={displaySize.w}
-            height={displaySize.h}
+            ref={overlay2DCanvasRef}
+            width={stageSize.w}
+            height={stageSize.h}
             className="absolute inset-0 w-full h-full pointer-events-none"
           />
 
-          {/* Magnetic Snap Guides (Borders, Centers, Objects) */}
+          {/* Magnetic Snap Guides */}
           {snapGuides.xs.map((x, idx) => (
             <div
               key={`sx-${idx}`}
               style={{
-                left: Math.max(0, Math.min(displaySize.w - 1, x)),
+                left: Math.max(0, Math.min(stageSize.w - 1, x)),
               }}
               className="absolute top-0 bottom-0 w-px bg-cyan-400 shadow-[0_0_6px_rgba(34,211,238,0.8)] pointer-events-none z-20"
             />
@@ -804,29 +1182,33 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
             <div
               key={`sy-${idx}`}
               style={{
-                top: Math.max(0, Math.min(displaySize.h - 1, y)),
+                top: Math.max(0, Math.min(stageSize.h - 1, y)),
               }}
               className="absolute left-0 right-0 h-px bg-cyan-400 shadow-[0_0_6px_rgba(34,211,238,0.8)] pointer-events-none z-20"
             />
           ))}
 
-          {/* Subtle resolution & lock status badge */}
-          <div className="absolute top-2 left-2 px-1.5 py-0.5 rounded-[2px] bg-black/70 border border-slate-700/60 text-[10px] font-mono text-slate-300 pointer-events-none flex items-center gap-1.5">
+          {/* Auto-Hide Top-Left Resolution & Edit Hint Badge */}
+          <div
+            className={`absolute top-2 left-2 px-2 py-0.5 rounded-[2px] bg-black/80 border border-slate-700/70 text-[11px] font-mono text-slate-200 pointer-events-none flex items-center gap-1.5 transition-opacity duration-300 ${
+              showHudBadge || selected.kind === "base" ? "opacity-100" : "opacity-0"
+            }`}
+          >
             <span>{outWidth}×{outHeight}</span>
             {selected.kind === "base" ? (
               <span className="text-amber-300 font-sans font-semibold">EDITING BASE</span>
             ) : (
-              <span className="text-slate-500 font-sans">Double-click to edit canvas</span>
+              <span className="text-slate-300 font-sans">Double-click to edit canvas</span>
             )}
           </div>
 
           {/* Base Canvas Confirm & Lock Floating Metro Bar */}
-          {selected.kind === "base" && !cropPickerMode.active && (
+          {selected.kind === "base" && (
             <div
               onClick={(e) => e.stopPropagation()}
               className="absolute top-2 right-2 z-30 flex items-center bg-[#11151f]/95 border border-amber-500/50 rounded-[2px] shadow-xl overflow-hidden"
             >
-              <span className="px-2.5 py-1 text-[11px] font-medium text-amber-200 border-r border-slate-800 whitespace-nowrap">
+              <span className="px-2.5 py-1 text-xs font-medium text-amber-200 border-r border-slate-800 whitespace-nowrap">
                 Drag handles to stretch/zoom
               </span>
               <button
@@ -839,24 +1221,44 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                   })
                 }
                 title="Reset base canvas zoom and position"
-                className="px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800 border-r border-slate-800 flex items-center gap-1 whitespace-nowrap"
+                className="px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 border-r border-slate-800 flex items-center gap-1 whitespace-nowrap"
               >
-                <RotateCcw className="w-3 h-3" />
+                <RotateCcw className="w-3.5 h-3.5" />
                 Reset
               </button>
               <button
                 onClick={() => onSelect({ kind: "none" })}
                 title="Confirm changes and lock base canvas (Enter)"
-                className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-[11px] font-semibold text-white flex items-center gap-1 whitespace-nowrap"
+                className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1 whitespace-nowrap"
               >
-                <Lock className="w-3 h-3" />
+                <Lock className="w-3.5 h-3.5" />
                 Confirm & Lock
               </button>
             </div>
           )}
 
+          {/* Hover Border Indicator for Unselected Overlays / Watermarks / Texts */}
+          {hoverBox && (
+            <div
+              style={{
+                left: hoverBox.cx,
+                top: hoverBox.cy,
+                width: hoverBox.w,
+                height: hoverBox.h,
+                transform: `translate(-50%, -50%) rotate(${hoverBox.rotDeg}deg)`,
+              }}
+              className="absolute border border-dashed border-cyan-300/80 pointer-events-none z-20"
+            >
+              {hoverBox.label && (
+                <span className="absolute -top-5 left-0 px-1.5 py-0.5 bg-black/85 text-[11px] font-medium text-cyan-200 whitespace-nowrap rounded-[2px]">
+                  {hoverBox.label}
+                </span>
+              )}
+            </div>
+          )}
+
           {/* Canva / PowerPoint Transform Gizmo */}
-          {activeBox && !cropPickerMode.active && (
+          {activeBox && (
             <div
               onClick={(e) => e.stopPropagation()}
               onPointerDown={(e) => startGizmoDrag(e, "move", activeBox)}
@@ -869,15 +1271,17 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                 height: activeBox.h,
                 transform: `translate(-50%, -50%) rotate(${activeBox.rotDeg}deg)`,
               }}
-              className={`absolute cursor-move border-2 ${
+              className={`absolute cursor-move border-2 z-20 ${
                 activeBox.kind === "base"
-                  ? "border-amber-400/80 border-dashed"
+                  ? "border-amber-400/90 border-dashed"
                   : activeBox.kind === "text"
                   ? "border-violet-400"
+                  : activeBox.kind === "image"
+                  ? "border-emerald-400"
                   : "border-cyan-400"
               }`}
             >
-              {/* Rotation Handle (for overlays & text) */}
+              {/* Rotation Handle */}
               {activeBox.kind !== "base" && (
                 <div
                   onPointerDown={(e) => startGizmoDrag(e, "rotate", activeBox)}
@@ -905,87 +1309,124 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                 <div
                   key={h}
                   onPointerDown={(e) => startGizmoDrag(e, h, activeBox)}
-                  className={`absolute w-3 h-3 rounded-sm bg-white border-2 border-indigo-600 shadow ${cls}`}
+                  className={`absolute w-3 h-3 rounded-[1px] bg-white border-2 border-indigo-600 shadow ${cls}`}
                 />
               ))}
             </div>
           )}
+        </div>
+      )}
+      </div>
 
-          {/* Source Crop Picker Overlay */}
-          {cropPickerMode.active && (
+      {/* Unstretched Source-Aspect Crop Picker (rendered in outer workspace!) */}
+      {media && cropPickerMode.active && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute inset-0 z-40 bg-black/90 flex items-center justify-center p-6"
+        >
+          <div
+            style={{ width: cropStageSize.w, height: cropStageSize.h }}
+            className="relative ring-1 ring-slate-700 bg-black shadow-2xl"
+          >
+            <canvas
+              ref={cropCanvasRef}
+              width={cropStageSize.w}
+              height={cropStageSize.h}
+              onPointerDown={(e) => startCropDrag(e, "new")}
+              onPointerMove={moveCropDrag}
+              onPointerUp={() => {
+                cropDragRef.current = null;
+              }}
+              className="w-full h-full cursor-crosshair block"
+            />
             <div
-              onClick={(e) => e.stopPropagation()}
-              className="absolute inset-0 z-30 bg-black/85 flex flex-col items-center justify-center"
+              onPointerDown={(e) => startCropDrag(e, "move")}
+              onPointerMove={moveCropDrag}
+              onPointerUp={() => {
+                cropDragRef.current = null;
+              }}
+              style={{
+                left: `${cropRect.x * 100}%`,
+                top: `${cropRect.y * 100}%`,
+                width: `${cropRect.w * 100}%`,
+                height: `${cropRect.h * 100}%`,
+                boxShadow: "0 0 0 9999px rgba(0, 0, 0, 0.62)",
+              }}
+              className="absolute border-2 border-emerald-400 cursor-move"
             >
-              <canvas
-                ref={cropCanvasRef}
-                width={displaySize.w}
-                height={displaySize.h}
-                onPointerDown={(e) => startCropDrag(e, "new")}
-                onPointerMove={moveCropDrag}
-                onPointerUp={() => {
-                  cropDragRef.current = null;
-                }}
-                className="w-full h-full cursor-crosshair"
-              />
-              {/* Dark mask around crop box */}
-              <div
-                onPointerDown={(e) => startCropDrag(e, "move")}
-                onPointerMove={moveCropDrag}
-                onPointerUp={() => {
-                  cropDragRef.current = null;
-                }}
-                style={{
-                  left: `${cropRect.x * 100}%`,
-                  top: `${cropRect.y * 100}%`,
-                  width: `${cropRect.w * 100}%`,
-                  height: `${cropRect.h * 100}%`,
-                  boxShadow: "0 0 0 9999px rgba(0, 0, 0, 0.62)",
-                }}
-                className="absolute border-2 border-emerald-400 cursor-move"
-              >
-                {(["nw", "ne", "sw", "se"] as const).map((corner) => (
-                  <div
-                    key={corner}
-                    onPointerDown={(e) => startCropDrag(e, corner)}
-                    className={`absolute w-3.5 h-3.5 bg-emerald-400 border-2 border-slate-950 rounded-sm ${
-                      corner === "nw"
-                        ? "-top-1.5 -left-1.5 cursor-nwse-resize"
-                        : corner === "ne"
-                        ? "-top-1.5 -right-1.5 cursor-nesw-resize"
-                        : corner === "sw"
-                        ? "-bottom-1.5 -left-1.5 cursor-nesw-resize"
-                        : "-bottom-1.5 -right-1.5 cursor-nwse-resize"
-                    }`}
-                  />
-                ))}
-              </div>
-
-              {/* Floating Crop Bar */}
-              <div className="absolute top-3 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-slate-900/95 border border-slate-700 rounded-lg px-3 py-1.5 shadow-xl">
-                <Crop className="w-4 h-4 text-emerald-400" />
-                <span className="text-xs font-medium text-slate-200">
-                  Drag to select HUD/element region to zoom & lock
-                </span>
-                <button
-                  onClick={() =>
-                    onConfirmCrop(cropRect, cropPickerMode.editingOverlayId)
-                  }
-                  className="ml-2 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1"
-                >
-                  <Check className="w-3.5 h-3.5" />
-                  {cropPickerMode.editingOverlayId ? "Update Region" : "Add Overlay"}
-                </button>
-                <button
-                  onClick={onCancelCrop}
-                  className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 flex items-center gap-1"
-                >
-                  <X className="w-3.5 h-3.5" />
-                  Cancel
-                </button>
-              </div>
+              {(["nw", "ne", "sw", "se"] as const).map((corner) => (
+                <div
+                  key={corner}
+                  onPointerDown={(e) => startCropDrag(e, corner)}
+                  className={`absolute w-3.5 h-3.5 bg-emerald-400 border-2 border-slate-950 rounded-[1px] ${
+                    corner === "nw"
+                      ? "-top-1.5 -left-1.5 cursor-nwse-resize"
+                      : corner === "ne"
+                      ? "-top-1.5 -right-1.5 cursor-nesw-resize"
+                      : corner === "sw"
+                      ? "-bottom-1.5 -left-1.5 cursor-nesw-resize"
+                      : "-bottom-1.5 -right-1.5 cursor-nwse-resize"
+                  }`}
+                />
+              ))}
             </div>
-          )}
+
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-[#11151f]/95 border border-slate-700 rounded-[2px] px-3 py-1.5 shadow-xl whitespace-nowrap">
+              <Crop className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span className="text-xs font-medium text-slate-200">
+                Select source region ({media.width}×{media.height})
+              </span>
+              <button
+                onClick={() =>
+                  onConfirmCrop(cropRect, cropPickerMode.editingOverlayId)
+                }
+                className="ml-2 px-2.5 py-1 rounded-[2px] bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1"
+              >
+                <Check className="w-3.5 h-3.5" />
+                {cropPickerMode.editingOverlayId ? "Update Region" : "Add Overlay"}
+              </button>
+              <button
+                onClick={onCancelCrop}
+                className="px-2 py-1 rounded-[2px] bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 flex items-center gap-1"
+              >
+                <X className="w-3.5 h-3.5" />
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Canvas Viewport Zoom Strip (Bottom-Right) */}
+      {media && !cropPickerMode.active && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute bottom-3 right-3 z-30 flex items-center bg-[#11151f]/95 border border-slate-800 rounded-[2px] shadow-lg overflow-hidden text-xs"
+        >
+          <button
+            onClick={() => setCanvasZoom((z) => Math.max(0.25, Math.round((z - 0.15) * 20) / 20))}
+            title="Zoom out canvas view (Ctrl + Scroll Down) to grab handles outside canvas"
+            aria-label="Zoom out canvas view"
+            className="h-7 px-2 hover:bg-slate-800 text-slate-300 border-r border-slate-800 flex items-center"
+          >
+            <ZoomOut className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={() => setCanvasZoom(1.0)}
+            title="Reset canvas view zoom to 100%"
+            aria-label="Reset canvas zoom to 100%"
+            className="h-7 px-2 hover:bg-slate-800 font-mono text-[11px] text-slate-200 border-r border-slate-800"
+          >
+            {Math.round(canvasZoom * 100)}%
+          </button>
+          <button
+            onClick={() => setCanvasZoom((z) => Math.min(2.0, Math.round((z + 0.15) * 20) / 20))}
+            title="Zoom in canvas view (Ctrl + Scroll Up)"
+            aria-label="Zoom in canvas view"
+            className="h-7 px-2 hover:bg-slate-800 text-slate-300 flex items-center"
+          >
+            <ZoomIn className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
     </div>

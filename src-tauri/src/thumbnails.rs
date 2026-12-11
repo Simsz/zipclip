@@ -1,8 +1,8 @@
-use crate::ffmpeg::{configure_tokio_command, resolve_binary};
+use crate::ffmpeg::{configure_tokio_background_command, resolve_binary};
 use crate::types::{AppState, ThumbnailEvent};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::Semaphore;
 
 pub async fn extract_thumbnails(
     app: AppHandle,
@@ -11,6 +11,8 @@ pub async fn extract_thumbnails(
     count: usize,
 ) -> Result<(), String> {
     let count = count.clamp(4, 40);
+    let my_gen = state.base_thumb_gen.fetch_add(1, Ordering::SeqCst) + 1;
+
     let (source_path, duration, session_dir, port) = {
         let reg = state.registry.read().await;
         let media = reg
@@ -31,7 +33,7 @@ pub async fn extract_thumbnails(
         .map_err(|e| format!("Failed to create thumb dir: {e}"))?;
 
     let ffmpeg = resolve_binary("ffmpeg");
-    let sem = Arc::new(Semaphore::new(6));
+    let sem = state.thumb_sem.clone();
     let safe_dur = duration.max(0.1);
 
     let mut handles = Vec::with_capacity(count);
@@ -51,25 +53,55 @@ pub async fn extract_thumbnails(
         let m_id = media_id.clone();
 
         handles.push(tokio::spawn(async move {
+            if state_ref.base_thumb_gen.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
             let Ok(_permit) = permit_sem.acquire_owned().await else {
                 return;
             };
+            if state_ref.base_thumb_gen.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+
             let mut cmd = tokio::process::Command::new(&ffmpeg_bin);
-            configure_tokio_command(&mut cmd);
+            configure_tokio_background_command(&mut cmd);
+            cmd.kill_on_drop(true);
             cmd.args([
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-threads",
+                "1",
+                "-noaccurate_seek",
                 "-ss",
                 &format!("{ts:.3}"),
                 "-i",
             ]);
             cmd.arg(&src);
-            cmd.args(["-frames:v", "1", "-vf", "scale=192:-2", "-q:v", "5", "-y"]);
+            cmd.args(["-frames:v", "1", "-vf", "scale=160:-2", "-q:v", "6", "-y"]);
             cmd.arg(&out_path);
+            cmd.stdout(std::process::Stdio::null());
+            cmd.stderr(std::process::Stdio::null());
 
-            if let Ok(status) = cmd.status().await {
+            let status_res = if let Ok(mut child) = cmd.spawn() {
+                let pid = child.id();
+                if let Some(p) = pid {
+                    state_ref.register_pid(p);
+                }
+                let st = child.wait().await;
+                if let Some(p) = pid {
+                    state_ref.unregister_pid(p);
+                }
+                st
+            } else {
+                return;
+            };
+
+            if let Ok(status) = status_res {
                 if status.success() && out_path.is_file() {
+                    if state_ref.base_thumb_gen.load(Ordering::Relaxed) != my_gen {
+                        return;
+                    }
                     {
                         let mut reg = state_ref.registry.write().await;
                         if let Some(item) = reg.items.get_mut(&m_id) {
@@ -104,6 +136,8 @@ pub async fn extract_thumbnail_times(
     media_id: String,
     times: Vec<f64>,
 ) -> Result<(), String> {
+    let my_gen = state.zoom_thumb_gen.fetch_add(1, Ordering::SeqCst) + 1;
+
     let (source_path, duration, session_dir, port) = {
         let reg = state.registry.read().await;
         let media = reg
@@ -124,11 +158,11 @@ pub async fn extract_thumbnail_times(
         .map_err(|e| format!("Failed to create thumb dir: {e}"))?;
 
     let ffmpeg = resolve_binary("ffmpeg");
-    let sem = Arc::new(Semaphore::new(6));
+    let sem = state.thumb_sem.clone();
     let safe_dur = duration.max(0.1);
 
     let mut handles = Vec::new();
-    for raw_ts in times.into_iter().take(24) {
+    for raw_ts in times.into_iter().take(12) {
         let ts = raw_ts.clamp(0.0, (safe_dur - 0.05).max(0.0));
         let key = 10_000usize + (ts * 1000.0).round() as usize;
 
@@ -163,24 +197,64 @@ pub async fn extract_thumbnail_times(
         let m_id = media_id.clone();
 
         handles.push(tokio::spawn(async move {
+            if state_ref.zoom_thumb_gen.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
             let Ok(_permit) = permit_sem.acquire_owned().await else {
                 return;
             };
+            if state_ref.zoom_thumb_gen.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+
+            // Re-check cache after waiting on semaphore
+            {
+                let reg = state_ref.registry.read().await;
+                if reg
+                    .items
+                    .get(&m_id)
+                    .and_then(|m| m.thumbs.get(&key))
+                    .is_some()
+                {
+                    return;
+                }
+            }
+
             let mut cmd = tokio::process::Command::new(&ffmpeg_bin);
-            configure_tokio_command(&mut cmd);
+            configure_tokio_background_command(&mut cmd);
+            cmd.kill_on_drop(true);
             cmd.args([
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-threads",
+                "1",
+                "-noaccurate_seek",
                 "-ss",
                 &format!("{ts:.3}"),
                 "-i",
             ]);
             cmd.arg(&src);
-            cmd.args(["-frames:v", "1", "-vf", "scale=192:-2", "-q:v", "5", "-y"]);
+            cmd.args(["-frames:v", "1", "-vf", "scale=160:-2", "-q:v", "6", "-y"]);
             cmd.arg(&out_path);
+            cmd.stdout(std::process::Stdio::null());
+            cmd.stderr(std::process::Stdio::null());
 
-            if let Ok(status) = cmd.status().await {
+            let status_res = if let Ok(mut child) = cmd.spawn() {
+                let pid = child.id();
+                if let Some(p) = pid {
+                    state_ref.register_pid(p);
+                }
+                let st = child.wait().await;
+                if let Some(p) = pid {
+                    state_ref.unregister_pid(p);
+                }
+                st
+            } else {
+                return;
+            };
+
+            if let Ok(status) = status_res {
                 if status.success() && out_path.is_file() {
                     {
                         let mut reg = state_ref.registry.write().await;

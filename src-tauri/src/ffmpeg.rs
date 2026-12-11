@@ -8,6 +8,8 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
+#[cfg(windows)]
+pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x00004000;
 
 pub fn configure_command(cmd: &mut Command) {
     #[cfg(windows)]
@@ -20,6 +22,13 @@ pub fn configure_tokio_command(cmd: &mut tokio::process::Command) {
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+pub fn configure_tokio_background_command(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
 }
 
@@ -271,7 +280,7 @@ pub fn probe_media(path: &Path, media_id: &str, port: u16) -> Result<MediaInfo, 
         .unwrap_or("")
         .to_ascii_lowercase();
     let browser_container = matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "webm");
-    let browser_vcodec = matches!(video_codec.as_str(), "h264" | "vp8" | "vp9" | "av1");
+    let browser_vcodec = matches!(video_codec.as_str(), "h264" | "hevc" | "vp8" | "vp9" | "av1");
     let needs_remux = !(browser_container && browser_vcodec);
 
     Ok(MediaInfo {

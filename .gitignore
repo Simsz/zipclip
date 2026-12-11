@@ -1,0 +1,17 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-portable/
+release-assets/
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+
+# Bundled large FFmpeg/FFprobe sidecars (fetched via scripts/fetch-ffmpeg.ps1)
+src-tauri/binaries/*.exe
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

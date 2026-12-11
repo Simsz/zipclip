@@ -1,0 +1,83 @@
+name: Release ZippyClip
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Portable & Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Fetch FFmpeg and FFprobe sidecars
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts/fetch-ffmpeg.ps1
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Type-check frontend
+        run: npx tsc --noEmit
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build installer and portable bundle
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts/build-portable.ps1
+
+      - name: Resolve release metadata and package assets
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "$env:GITHUB_REF_NAME" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          $outDir = "release-assets"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $portableZip = Join-Path $outDir "ZippyClip_${tag}_windows-x64-portable.zip"
+          Compress-Archive -Path "dist-portable\*" -DestinationPath $portableZip -Force
+
+          $nsisExe = Get-ChildItem "src-tauri\target\release\bundle\nsis" -Filter "*x64-setup.exe" | Select-Object -First 1
+          if (-not $nsisExe) {
+            throw "NSIS installer not found in src-tauri/target/release/bundle/nsis"
+          }
+          Copy-Item $nsisExe.FullName -Destination (Join-Path $outDir "ZippyClip_${tag}_windows-x64-setup.exe") -Force
+
+          Get-ChildItem $outDir | Format-Table Name, Length
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ZippyClip ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: release-assets/*

@@ -1,7 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Maximize2, RotateCcw, X, ZoomIn, ZoomOut } from "lucide-react";
 import { formatTimecode } from "../engine/playbackController";
-import type { CutRange, ThumbnailItem } from "../types/project";
+import type {
+  CutRange,
+  ImageOverlay,
+  SelectedTarget,
+  TextOverlay,
+  ThumbnailItem,
+  VideoOverlayConfig,
+} from "../types/project";
 
 interface TimelineProps {
   duration: number;
@@ -13,6 +20,17 @@ interface TimelineProps {
   selectedCutId: string | null;
   pendingCutStart: number | null;
   thumbnails: ThumbnailItem[];
+  overlays: VideoOverlayConfig[];
+  images: ImageOverlay[];
+  texts: TextOverlay[];
+  selected: SelectedTarget;
+  onSelectTarget: (target: SelectedTarget) => void;
+  onUpdateLayerTiming: (
+    kind: "overlay" | "image" | "text",
+    id: string,
+    startTime: number | null,
+    endTime: number | null
+  ) => void;
   onSeek: (time: number) => void;
   onRequestThumbnailTimes: (times: number[]) => void;
   onChangeTrim: (trimIn: number, trimOut: number) => void;
@@ -33,6 +51,12 @@ export const Timeline: React.FC<TimelineProps> = ({
   selectedCutId,
   pendingCutStart,
   thumbnails,
+  overlays,
+  images,
+  texts,
+  selected,
+  onSelectTarget,
+  onUpdateLayerTiming,
   onSeek,
   onRequestThumbnailTimes,
   onChangeTrim,
@@ -298,6 +322,96 @@ export const Timeline: React.FC<TimelineProps> = ({
           return { ...c, end: Math.min(trimOut, Math.max(c.start + 0.1, t)) };
         })
       );
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  interface TimedBarItem {
+    kind: "overlay" | "image" | "text";
+    id: string;
+    name: string;
+    startTime: number | null;
+    endTime: number | null;
+    barStart: number;
+    barEnd: number;
+  }
+
+  const timedBars: TimedBarItem[] = [];
+  if (duration > 0) {
+    for (const t of texts) {
+      if (!t.enabled || (t.startTime == null && t.endTime == null)) continue;
+      timedBars.push({
+        kind: "text",
+        id: t.id,
+        name: t.name,
+        startTime: t.startTime ?? null,
+        endTime: t.endTime ?? null,
+        barStart: Math.max(0, t.startTime ?? 0),
+        barEnd: Math.min(safeDur, t.endTime ?? safeDur),
+      });
+    }
+    for (const im of images) {
+      if (!im.enabled || (!im.isAnimated && im.startTime == null && im.endTime == null)) {
+        continue;
+      }
+      timedBars.push({
+        kind: "image",
+        id: im.id,
+        name: im.name,
+        startTime: im.startTime ?? null,
+        endTime: im.endTime ?? null,
+        barStart: Math.max(0, im.startTime ?? 0),
+        barEnd: Math.min(safeDur, im.endTime ?? safeDur),
+      });
+    }
+    for (const ov of overlays) {
+      if (!ov.enabled || (ov.startTime == null && ov.endTime == null)) continue;
+      timedBars.push({
+        kind: "overlay",
+        id: ov.id,
+        name: ov.name,
+        startTime: ov.startTime ?? null,
+        endTime: ov.endTime ?? null,
+        barStart: Math.max(0, ov.startTime ?? 0),
+        barEnd: Math.min(safeDur, ov.endTime ?? safeDur),
+      });
+    }
+  }
+
+  const startTimingBarDrag = (
+    item: TimedBarItem,
+    mode: "start" | "end" | "move",
+    e: React.PointerEvent
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    onSelectTarget({ kind: item.kind, id: item.id });
+    const anchorTime = clientXToTime(e.clientX);
+    const origStart = item.barStart;
+    const origEnd = Math.max(item.barStart + 0.1, item.barEnd);
+    const span = origEnd - origStart;
+    const round2 = (v: number) => Math.round(v * 100) / 100;
+
+    const onMove = (ev: PointerEvent) => {
+      const t = clientXToTime(ev.clientX);
+      if (mode === "start") {
+        const nextS = round2(Math.max(0, Math.min(origEnd - 0.1, t)));
+        onUpdateLayerTiming(item.kind, item.id, nextS, item.endTime);
+      } else if (mode === "end") {
+        const nextE = round2(Math.min(safeDur, Math.max(origStart + 0.1, t)));
+        onUpdateLayerTiming(item.kind, item.id, item.startTime, nextE);
+      } else {
+        const delta = t - anchorTime;
+        const clampedStart = Math.max(0, Math.min(safeDur - span, origStart + delta));
+        const nextS = round2(clampedStart);
+        const nextE = round2(Math.min(safeDur, clampedStart + span));
+        onUpdateLayerTiming(item.kind, item.id, nextS, nextE);
+      }
     };
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
@@ -595,6 +709,51 @@ export const Timeline: React.FC<TimelineProps> = ({
               style={{ left: toPct(pendingCutStart) }}
               className="absolute inset-y-0 -translate-x-1/2 w-0.5 bg-amber-400 pointer-events-none z-20"
             />
+          )}
+
+          {/* Timed Overlay / GIF / Text Bars */}
+          {timedBars.length > 0 && (
+            <div className="absolute top-1 left-0 right-0 flex flex-col gap-0.5 pointer-events-none z-[15]">
+              {timedBars.slice(0, 3).map((bar) => {
+                const leftPct = (bar.barStart / safeDur) * 100;
+                const widthPct = Math.max(
+                  0.6,
+                  ((Math.max(bar.barStart + 0.05, bar.barEnd) - bar.barStart) / safeDur) * 100
+                );
+                const isSel =
+                  "id" in selected &&
+                  selected.kind === bar.kind &&
+                  selected.id === bar.id;
+                const colorCls =
+                  bar.kind === "text"
+                    ? "bg-violet-600/80 border-violet-300 text-violet-100"
+                    : bar.kind === "image"
+                    ? "bg-emerald-600/80 border-emerald-300 text-emerald-100"
+                    : "bg-cyan-600/80 border-cyan-300 text-cyan-100";
+                return (
+                  <div key={`${bar.kind}-${bar.id}`} className="relative h-3.5 w-full">
+                    <div
+                      onPointerDown={(e) => startTimingBarDrag(bar, "move", e)}
+                      style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                      title={`${bar.name}: ${formatTimecode(bar.barStart)} → ${formatTimecode(bar.barEnd)} (drag to slide, edges to resize)`}
+                      className={`pointer-events-auto absolute inset-y-0 px-1.5 flex items-center cursor-grab active:cursor-grabbing border rounded-[2px] text-[10px] font-semibold truncate ${colorCls} ${
+                        isSel ? "ring-1 ring-white" : "opacity-85 hover:opacity-100"
+                      }`}
+                    >
+                      <div
+                        onPointerDown={(e) => startTimingBarDrag(bar, "start", e)}
+                        className="absolute inset-y-0 left-0 w-1.5 cursor-ew-resize hover:bg-white/40"
+                      />
+                      <span className="truncate pointer-events-none">{bar.name}</span>
+                      <div
+                        onPointerDown={(e) => startTimingBarDrag(bar, "end", e)}
+                        className="absolute inset-y-0 right-0 w-1.5 cursor-ew-resize hover:bg-white/40"
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           )}
 
           {/* Interior Cut Ranges */}

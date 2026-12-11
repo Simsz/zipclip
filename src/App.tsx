@@ -32,7 +32,9 @@ import {
   requestThumbnailTimes,
   saveAppSettings,
 } from "./api/tauri";
+import { probeAnimatedImage } from "./engine/animatedImageCache";
 import { AudioMixerEngine } from "./engine/audioEngine";
+import { isLayerVisibleAtTime } from "./engine/textRenderer";
 import {
   getEffectiveDuration,
   getKeptSegments,
@@ -866,11 +868,14 @@ export function App() {
               const seg = segs[i];
               if (t >= seg.end - 0.02 && t < seg.cutAfterEnd - 0.02) {
                 if (seg.transitionAfter !== "hard" && seg.transitionAfterSec > 0.04) {
+                  const visibleOverlays = overlays.filter((ov) =>
+                    isLayerVisibleAtTime(ov, t)
+                  );
                   compositorRef.current?.captureOutgoingFrame(
                     outWidth,
                     outHeight,
                     baseTransform,
-                    overlays
+                    visibleOverlays
                   );
                   transitionAnimRef.current = {
                     type: seg.transitionAfter,
@@ -1014,39 +1019,50 @@ export function App() {
     }
     try {
       const dataUrl = await readImageDataUrl(picked);
-      const img = new Image();
-      img.onload = () => {
-        const natW = Math.max(1, img.naturalWidth);
-        const natH = Math.max(1, img.naturalHeight);
-        const imgAspect = natW / natH;
-        const outAspect = outWidth / Math.max(outHeight, 1);
-        const destH = 0.18;
-        const destW = Math.min(0.5, (destH * imgAspect) / outAspect);
-        const fileName = picked.split(/[\\/]/).pop() || `Watermark ${images.length + 1}`;
-        const id = crypto.randomUUID();
-        const item: ImageOverlay = {
-          id,
-          name: fileName.replace(/\.[^.]+$/, ""),
-          enabled: true,
-          dataUrl,
-          naturalWidth: natW,
-          naturalHeight: natH,
-          opacity: 0.9,
-          lockAspect: true,
-          dest: {
-            x: 0.84,
-            y: 0.14,
-            w: Math.max(0.04, destW),
-            h: destH,
-            rotationDeg: 0,
-          },
-        };
-        setImages((prev) => [...prev, item]);
-        setSelected({ kind: "image", id });
-        setInspectorTab("layers");
-        flashAction("Watermark Added");
+      const [dims, animInfo] = await Promise.all([
+        new Promise<{ w: number; h: number }>((resolve, reject) => {
+          const img = new Image();
+          img.onload = () =>
+            resolve({
+              w: Math.max(1, img.naturalWidth),
+              h: Math.max(1, img.naturalHeight),
+            });
+          img.onerror = () => reject(new Error("Failed to decode image"));
+          img.src = dataUrl;
+        }),
+        probeAnimatedImage(dataUrl),
+      ]);
+
+      const imgAspect = dims.w / dims.h;
+      const outAspect = outWidth / Math.max(outHeight, 1);
+      const destH = 0.18;
+      const destW = Math.min(0.5, (destH * imgAspect) / outAspect);
+      const fileName = picked.split(/[\\/]/).pop() || `Watermark ${images.length + 1}`;
+      const id = crypto.randomUUID();
+      const item: ImageOverlay = {
+        id,
+        name: fileName.replace(/\.[^.]+$/, ""),
+        enabled: true,
+        dataUrl,
+        naturalWidth: dims.w,
+        naturalHeight: dims.h,
+        opacity: 0.9,
+        lockAspect: true,
+        isAnimated: animInfo.isAnimated,
+        loopAnimation: true,
+        animationDurationSec: animInfo.durationSec > 0 ? animInfo.durationSec : undefined,
+        dest: {
+          x: 0.84,
+          y: 0.14,
+          w: Math.max(0.04, destW),
+          h: destH,
+          rotationDeg: 0,
+        },
       };
-      img.src = dataUrl;
+      setImages((prev) => [...prev, item]);
+      setSelected({ kind: "image", id });
+      setInspectorTab("layers");
+      flashAction(animInfo.isAnimated ? "Animated GIF Added" : "Watermark Added");
     } catch (err) {
       showToast(`Failed to load watermark: ${String(err)}`);
     }
@@ -1403,6 +1419,7 @@ export function App() {
             media={media}
             videoRef={videoRef}
             isPlaying={isPlaying}
+            currentTime={currentTime}
             outWidth={outWidth}
             outHeight={outHeight}
             baseTransform={baseTransform}
@@ -1466,6 +1483,28 @@ export function App() {
             selectedCutId={selectedCutId}
             pendingCutStart={pendingCutStart}
             thumbnails={thumbnails}
+            overlays={overlays}
+            images={images}
+            texts={texts}
+            selected={selected}
+            onSelectTarget={setSelected}
+            onUpdateLayerTiming={(kind, id, startTime, endTime) => {
+              if (kind === "overlay") {
+                setOverlays((prev) =>
+                  prev.map((o) => (o.id === id ? { ...o, startTime, endTime } : o))
+                );
+              } else if (kind === "image") {
+                setImages((prev) =>
+                  prev.map((im) =>
+                    im.id === id ? { ...im, startTime, endTime } : im
+                  )
+                );
+              } else {
+                setTexts((prev) =>
+                  prev.map((t) => (t.id === id ? { ...t, startTime, endTime } : t))
+                );
+              }
+            }}
             onSeek={seekTo}
             onRequestThumbnailTimes={handleRequestThumbnailTimes}
             onChangeTrim={(i, o) => {
@@ -1488,7 +1527,9 @@ export function App() {
           outHeight={outHeight}
           srcWidth={media?.width ?? 1920}
           srcHeight={media?.height ?? 1080}
+          duration={media?.duration ?? 0}
           currentTime={currentTime}
+          onSeek={seekTo}
           baseTransform={baseTransform}
           onChangeBaseTransform={setBaseTransform}
           overlays={overlays}

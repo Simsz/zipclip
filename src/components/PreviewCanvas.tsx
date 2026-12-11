@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Crop, Film, Lock, RotateCcw, Upload, X, ZoomIn, ZoomOut } from "lucide-react";
 import gooseLoaderUrl from "../assets/goose-loader.webp";
 import { WebGLCompositor } from "../engine/webglCompositor";
-import { renderOverlayCanvas2D } from "../engine/textRenderer";
+import { isLayerVisibleAtTime, renderOverlayCanvas2D } from "../engine/textRenderer";
 import type {
   BaseTransform,
   ImageOverlay,
@@ -19,6 +19,7 @@ interface PreviewCanvasProps {
   media: MediaInfo | null;
   videoRef: React.RefObject<HTMLVideoElement | null>;
   isPlaying: boolean;
+  currentTime: number;
   outWidth: number;
   outHeight: number;
   baseTransform: BaseTransform;
@@ -104,6 +105,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
   media,
   videoRef,
   isPlaying,
+  currentTime,
   outWidth,
   outHeight,
   baseTransform,
@@ -235,6 +237,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
     overlays,
     images,
     texts,
+    currentTime,
     stageSize,
     cropStageSize,
     cropPickerActive: cropPickerMode.active,
@@ -245,6 +248,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
     overlays,
     images,
     texts,
+    currentTime,
     stageSize,
     cropStageSize,
     cropPickerActive: cropPickerMode.active,
@@ -268,6 +272,12 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
       const uploaded =
         video && comp ? comp.uploadVideoFrameIfNeeded(video) : false;
 
+      const timeNow =
+        video && video.readyState >= 1 ? video.currentTime : st.currentTime;
+      const visibleOverlays = st.overlays.filter((ov) =>
+        isLayerVisibleAtTime(ov, timeNow)
+      );
+
       if (
         comp &&
         video &&
@@ -278,7 +288,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
           st.stageSize.w,
           st.stageSize.h,
           st.baseTransform,
-          st.overlays,
+          visibleOverlays,
           activeTransitionRef.current
         );
       }
@@ -296,7 +306,8 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
             () => {
               dirtyRef.current = true;
               kickRender();
-            }
+            },
+            timeNow
           );
         }
       }
@@ -389,6 +400,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
     texts,
     stageSize.w,
     stageSize.h,
+    currentTime,
     cropPickerMode.active,
     cropStageSize.w,
     cropStageSize.h,
@@ -543,21 +555,21 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
 
     for (let i = texts.length - 1; i >= 0; i--) {
       const t = texts[i];
-      if (!t.enabled) continue;
+      if (!isLayerVisibleAtTime(t, currentTime)) continue;
       if (hitRotatedBox(t.dest.x, t.dest.y, t.dest.w, t.dest.h, t.dest.rotationDeg)) {
         return { kind: "text", id: t.id };
       }
     }
     for (let i = images.length - 1; i >= 0; i--) {
       const im = images[i];
-      if (!im.enabled) continue;
+      if (!isLayerVisibleAtTime(im, currentTime)) continue;
       if (hitRotatedBox(im.dest.x, im.dest.y, im.dest.w, im.dest.h, im.dest.rotationDeg)) {
         return { kind: "image", id: im.id };
       }
     }
     for (let i = overlays.length - 1; i >= 0; i--) {
       const ov = overlays[i];
-      if (!ov.enabled) continue;
+      if (!isLayerVisibleAtTime(ov, currentTime)) continue;
       if (hitRotatedBox(ov.dest.x, ov.dest.y, ov.dest.w, ov.dest.h, ov.dest.rotationDeg)) {
         return { kind: "overlay", id: ov.id };
       }
@@ -615,17 +627,17 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
       );
     }
     for (const o of overlays) {
-      if (!o.enabled) continue;
+      if (!isLayerVisibleAtTime(o, currentTime)) continue;
       if (excludeKind === "overlay" && o.id === excludeId) continue;
       addAabb(o.dest.x * w, o.dest.y * h, o.dest.w * w, o.dest.h * h, o.dest.rotationDeg);
     }
     for (const im of images) {
-      if (!im.enabled) continue;
+      if (!isLayerVisibleAtTime(im, currentTime)) continue;
       if (excludeKind === "image" && im.id === excludeId) continue;
       addAabb(im.dest.x * w, im.dest.y * h, im.dest.w * w, im.dest.h * h, im.dest.rotationDeg);
     }
     for (const t of texts) {
-      if (!t.enabled) continue;
+      if (!isLayerVisibleAtTime(t, currentTime)) continue;
       if (excludeKind === "text" && t.id === excludeId) continue;
       addAabb(t.dest.x * w, t.dest.y * h, t.dest.w * w, t.dest.h * h, t.dest.rotationDeg);
     }
@@ -969,6 +981,22 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
     }
   };
 
+  const isSelectedOutsideWindow = (() => {
+    if (selected.kind === "overlay") {
+      const ov = overlays.find((o) => o.id === selected.id);
+      return Boolean(ov && ov.enabled && !isLayerVisibleAtTime(ov, currentTime));
+    }
+    if (selected.kind === "image") {
+      const im = images.find((i) => i.id === selected.id);
+      return Boolean(im && im.enabled && !isLayerVisibleAtTime(im, currentTime));
+    }
+    if (selected.kind === "text") {
+      const t = texts.find((x) => x.id === selected.id);
+      return Boolean(t && t.enabled && !isLayerVisibleAtTime(t, currentTime));
+    }
+    return false;
+  })();
+
   const activeBox = getBoxForTarget(selected);
   const hoverBox =
     hoveredTarget.kind !== "none" &&
@@ -1290,6 +1318,12 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                 >
                   <div className="w-3.5 h-3.5 rounded-full bg-white border-2 border-indigo-500 shadow" />
                   <div className="w-0.5 h-3.5 bg-indigo-400" />
+                </div>
+              )}
+
+              {isSelectedOutsideWindow && (
+                <div className="absolute -bottom-6 left-1/2 -translate-x-1/2 px-1.5 py-0.5 bg-amber-950/90 border border-amber-500/70 text-[10px] font-semibold text-amber-200 whitespace-nowrap rounded-[2px] pointer-events-none">
+                  Outside time window
                 </div>
               )}
 

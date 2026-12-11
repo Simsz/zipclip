@@ -181,6 +181,65 @@ pub fn compute_kept_segments(
     Ok(segments)
 }
 
+fn segment_local_window(
+    seg: &KeptSegment,
+    start_time: Option<f64>,
+    end_time: Option<f64>,
+) -> Option<(f64, f64, bool)> {
+    if start_time.is_none() && end_time.is_none() {
+        return Some((0.0, seg.duration, true));
+    }
+    let win_s = start_time.unwrap_or(0.0).max(0.0);
+    let win_e = end_time.unwrap_or(f64::INFINITY);
+    let inter_s = win_s.max(seg.start);
+    let inter_e = win_e.min(seg.end);
+    if inter_e <= inter_s + 1e-4 {
+        return None;
+    }
+    let local_s = (inter_s - seg.start).max(0.0);
+    let local_e = (inter_e - seg.start).min(seg.duration);
+    let is_full = local_s <= 1e-4 && local_e >= seg.duration - 1e-4;
+    Some((local_s, local_e, is_full))
+}
+
+fn total_output_duration(segments: &[KeptSegment]) -> f64 {
+    let mut out_t = 0.0;
+    for (i, seg) in segments.iter().enumerate() {
+        let overlap = if i + 1 < segments.len() && seg.transition_after != "hard" {
+            seg.transition_after_sec
+        } else {
+            0.0
+        };
+        out_t += seg.duration - overlap;
+    }
+    out_t.max(0.0)
+}
+
+fn source_time_to_output_time(segments: &[KeptSegment], src_time: f64) -> f64 {
+    if segments.is_empty() {
+        return 0.0;
+    }
+    if src_time <= segments[0].start {
+        return 0.0;
+    }
+    let mut seg_out_start = 0.0;
+    for (i, seg) in segments.iter().enumerate() {
+        if src_time < seg.start {
+            return seg_out_start;
+        }
+        if src_time <= seg.end {
+            return seg_out_start + (src_time - seg.start);
+        }
+        let overlap = if i + 1 < segments.len() && seg.transition_after != "hard" {
+            seg.transition_after_sec
+        } else {
+            0.0
+        };
+        seg_out_start += seg.duration - overlap;
+    }
+    seg_out_start
+}
+
 fn even_dim(v: f64, min_val: u32) -> u32 {
     let r = (v.round() as i64).max(min_val as i64) as u32;
     if r % 2 == 0 {
@@ -207,6 +266,7 @@ fn has_no_visual_layers(req: &ExportRequest) -> bool {
             .text_layer_png_base64
             .as_ref()
             .is_some_and(|s| !s.is_empty())
+        && req.timed_overlays.is_empty()
 }
 
 fn is_fast_copy_eligible(req: &ExportRequest, segments: &[KeptSegment]) -> bool {
@@ -1384,10 +1444,26 @@ where
 
     let enabled_overlays: Vec<&VideoOverlayConfig> =
         req.overlays.iter().filter(|o| o.enabled).collect();
+    let mut seg_active_overlays: Vec<Vec<(usize, f64, f64, bool)>> =
+        vec![Vec::new(); segments.len()];
+    let mut ov_active_segs: Vec<Vec<usize>> = vec![Vec::new(); enabled_overlays.len()];
+
+    for (si, seg) in segments.iter().enumerate() {
+        for (oi, ov) in enabled_overlays.iter().enumerate() {
+            if let Some((ls, le, is_full)) = segment_local_window(seg, ov.start_time, ov.end_time) {
+                seg_active_overlays[si].push((oi, ls, le, is_full));
+                ov_active_segs[oi].push(si);
+            }
+        }
+    }
+
     let mut mask_inputs: Vec<Option<usize>> = vec![None; enabled_overlays.len()];
     let mut border_inputs: Vec<Option<usize>> = vec![None; enabled_overlays.len()];
 
     for (oi, ov) in enabled_overlays.iter().enumerate() {
+        if ov_active_segs[oi].is_empty() {
+            continue;
+        }
         let needs_shape_mask =
             ov.shape != "rect" || ov.feather > 0.001 || ov.shape_rotation_deg.abs() > 0.05;
         if needs_shape_mask {
@@ -1426,22 +1502,33 @@ where
     }
 
     let mut fc: Vec<String> = Vec::new();
-    let seg_count = segments.len();
     for (oi, _) in enabled_overlays.iter().enumerate() {
+        let active_sis = &ov_active_segs[oi];
+        if active_sis.is_empty() {
+            continue;
+        }
         if let Some(m_idx) = mask_inputs[oi] {
-            if seg_count > 1 {
-                let targets: String = (0..seg_count).map(|si| format!("[ovm_{oi}_{si}]")).collect();
-                fc.push(format!("[{m_idx}:v]format=gray,split={seg_count}{targets}"));
+            if active_sis.len() > 1 {
+                let targets: String = active_sis.iter().map(|si| format!("[ovm_{oi}_{si}]")).collect();
+                fc.push(format!(
+                    "[{m_idx}:v]format=gray,split={}{targets}",
+                    active_sis.len()
+                ));
             } else {
-                fc.push(format!("[{m_idx}:v]format=gray[ovm_{oi}_0]"));
+                let si = active_sis[0];
+                fc.push(format!("[{m_idx}:v]format=gray[ovm_{oi}_{si}]"));
             }
         }
         if let Some(b_idx) = border_inputs[oi] {
-            if seg_count > 1 {
-                let targets: String = (0..seg_count).map(|si| format!("[ovb_{oi}_{si}]")).collect();
-                fc.push(format!("[{b_idx}:v]format=rgba,split={seg_count}{targets}"));
+            if active_sis.len() > 1 {
+                let targets: String = active_sis.iter().map(|si| format!("[ovb_{oi}_{si}]")).collect();
+                fc.push(format!(
+                    "[{b_idx}:v]format=rgba,split={}{targets}",
+                    active_sis.len()
+                ));
             } else {
-                fc.push(format!("[{b_idx}:v]format=rgba[ovb_{oi}_0]"));
+                let si = active_sis[0];
+                fc.push(format!("[{b_idx}:v]format=rgba[ovb_{oi}_{si}]"));
             }
         }
     }
@@ -1458,12 +1545,13 @@ where
     let same_res = out_w == req.src_width && out_h == req.src_height;
 
     for (i, seg) in segments.iter().enumerate() {
-        let base_src = if enabled_overlays.is_empty() {
+        let active_for_seg = &seg_active_overlays[i];
+        let base_src = if active_for_seg.is_empty() {
             format!("{i}:v")
         } else {
-            let count = 1 + enabled_overlays.len();
+            let count = 1 + active_for_seg.len();
             let mut labels = vec![format!("s{i}_base_in")];
-            for oi in 0..enabled_overlays.len() {
+            for &(oi, _, _, _) in active_for_seg {
                 labels.push(format!("s{i}_ov_in_{oi}"));
             }
             let split_targets: String = labels.iter().map(|l| format!("[{l}]")).collect();
@@ -1508,7 +1596,8 @@ where
             ));
         }
 
-        for (oi, ov) in enabled_overlays.iter().enumerate() {
+        for (step_idx, &(oi, local_s, local_e, is_full)) in active_for_seg.iter().enumerate() {
+            let ov = enabled_overlays[oi];
             let in_lbl = format!("s{i}_ov_in_{oi}");
             let ov_lbl = format!("s{i}_ov_{oi}");
             let m_lbl = mask_inputs[oi].map(|_| format!("ovm_{oi}_{i}"));
@@ -1525,9 +1614,14 @@ where
                 b_lbl.as_deref(),
             );
             fc.extend(chain_lines);
-            let next_canvas = format!("s{i}_canvas{}", oi + 1);
+            let next_canvas = format!("s{i}_canvas{}", step_idx + 1);
+            let enable_part = if is_full {
+                String::new()
+            } else {
+                format!(":enable='between(t,{local_s:.4},{local_e:.4})'")
+            };
             fc.push(format!(
-                "[{cur_canvas}][{ov_lbl}]overlay=x='{cx}-w/2':y='{cy}-h/2':format=auto[{next_canvas}]"
+                "[{cur_canvas}][{ov_lbl}]overlay=x='{cx}-w/2':y='{cy}-h/2':format=auto{enable_part}[{next_canvas}]"
             ));
             cur_canvas = next_canvas;
         }
@@ -1540,13 +1634,124 @@ where
     let acc_label =
         append_video_transition_filters(&mut fc, segments, &checker_inputs, out_w, out_h, "yuv420p")?;
 
-    let final_v_label = if let Some(t_idx) = text_input_idx {
+    let total_out_dur = total_output_duration(segments);
+    let mut cur_v = acc_label;
+    let mut step_out_idx = 0usize;
+
+    if let Some(t_idx) = text_input_idx {
+        let next_v = format!("vcomp_{step_out_idx}");
+        step_out_idx += 1;
         fc.push(format!(
-            "[{acc_label}][{t_idx}:v]overlay=0:0:format=auto,format=yuv420p[vout]"
+            "[{cur_v}][{t_idx}:v]overlay=0:0:format=auto[{next_v}]"
         ));
+        cur_v = next_v;
+    }
+
+    for (ti, layer) in req.timed_overlays.iter().enumerate() {
+        let out_s = layer
+            .start_time
+            .map(|t| source_time_to_output_time(segments, t))
+            .unwrap_or(0.0)
+            .clamp(0.0, total_out_dur);
+        let out_e = layer
+            .end_time
+            .map(|t| source_time_to_output_time(segments, t))
+            .unwrap_or(total_out_dur)
+            .clamp(0.0, total_out_dur);
+        if out_e <= out_s + 0.01 {
+            continue;
+        }
+
+        let trimmed_b64 = layer
+            .data_base64
+            .split_once(',')
+            .map(|(_, rhs)| rhs)
+            .unwrap_or(layer.data_base64.as_str());
+        if trimmed_b64.is_empty() {
+            continue;
+        }
+        let bytes = STANDARD
+            .decode(trimmed_b64)
+            .map_err(|e| format!("Invalid timed overlay base64: {e}"))?;
+        if bytes.is_empty() {
+            continue;
+        }
+
+        let is_full_window = out_s <= 0.01 && out_e >= total_out_dur - 0.01;
+        let enable_part = if is_full_window {
+            String::new()
+        } else {
+            format!(":enable='between(t,{out_s:.4},{out_e:.4})'")
+        };
+
+        if layer.kind == "gif" {
+            let gif_path = work_dir.join(format!("timed_ov_{ti}.gif"));
+            std::fs::write(&gif_path, &bytes)
+                .map_err(|e| format!("Failed to write timed GIF: {e}"))?;
+            cmd.arg("-ignore_loop")
+                .arg(if layer.loop_animation { "0" } else { "1" })
+                .arg("-i")
+                .arg(&gif_path);
+            let in_idx = next_input_idx;
+            next_input_idx += 1;
+
+            let w_px = (layer.width_px.round() as i64).max(2);
+            let h_px = (layer.height_px.round() as i64).max(2);
+            let cx = layer.x_px.round() as i64;
+            let cy = layer.y_px.round() as i64;
+            let opacity = layer.opacity.clamp(0.0, 1.0);
+            let opacity_filter = if (opacity - 1.0).abs() > 0.01 {
+                format!(",colorchannelmixer=aa={opacity:.4}")
+            } else {
+                String::new()
+            };
+            let rot_filter = if layer.rotation_deg.abs() > 0.05 {
+                let rad = layer.rotation_deg * std::f64::consts::PI / 180.0;
+                format!(",rotate={rad:.6}:ow='rotw({rad:.6})':oh='roth({rad:.6})':c=none")
+            } else {
+                String::new()
+            };
+            let win_dur = (out_e - out_s).max(0.05);
+            let timing_filter = if layer.loop_animation {
+                format!(",trim=start=0:end={win_dur:.4},setpts=PTS-STARTPTS+{out_s:.4}/TB")
+            } else {
+                format!(",setpts=PTS-STARTPTS+{out_s:.4}/TB")
+            };
+
+            let gif_lbl = format!("timed_gif_{ti}");
+            fc.push(format!(
+                "[{in_idx}:v]scale={w_px}:{h_px}:flags=lanczos,format=rgba{opacity_filter}{rot_filter}{timing_filter}[{gif_lbl}]"
+            ));
+            let next_v = format!("vcomp_{step_out_idx}");
+            step_out_idx += 1;
+            fc.push(format!(
+                "[{cur_v}][{gif_lbl}]overlay=x='{cx}-overlay_w/2':y='{cy}-overlay_h/2':format=auto:eof_action=pass{enable_part}[{next_v}]"
+            ));
+            cur_v = next_v;
+        } else {
+            let png_path = work_dir.join(format!("timed_ov_{ti}.png"));
+            std::fs::write(&png_path, &bytes)
+                .map_err(|e| format!("Failed to write timed PNG: {e}"))?;
+            cmd.arg("-i").arg(&png_path);
+            let in_idx = next_input_idx;
+            next_input_idx += 1;
+
+            let x_px = layer.x_px.round() as i64;
+            let y_px = layer.y_px.round() as i64;
+            let next_v = format!("vcomp_{step_out_idx}");
+            step_out_idx += 1;
+            fc.push(format!(
+                "[{cur_v}][{in_idx}:v]overlay=x={x_px}:y={y_px}:format=auto{enable_part}[{next_v}]"
+            ));
+            cur_v = next_v;
+        }
+    }
+
+    let final_v_label = if step_out_idx > 0 {
+        fc.push(format!("[{cur_v}]format=yuv420p[vout]"));
         "vout".to_string()
     } else {
-        acc_label
+        cur_v
     };
 
     let mapped_audio_labels = append_audio_filtergraph(&mut fc, req, segments);
@@ -2647,8 +2852,11 @@ mod tests {
                 shape: "circle".to_string(),
                 shape_rotation_deg: 0.0,
                 feather: 0.15,
+                start_time: None,
+                end_time: None,
             }],
             text_layer_png_base64: Some(tiny_png_b64.to_string()),
+            timed_overlays: vec![],
             audio_tracks: vec![
                 AudioTrackMix {
                     index: 0,
@@ -3021,6 +3229,7 @@ if ($res -like "ERROR*") { exit 1 }
             },
             overlays: vec![],
             text_layer_png_base64: None,
+            timed_overlays: vec![],
             audio_tracks: vec![AudioTrackMix {
                 index: 0,
                 enabled: true,
@@ -3150,6 +3359,7 @@ if ($res -like "ERROR*") { exit 1 }
             },
             overlays: vec![],
             text_layer_png_base64: None,
+            timed_overlays: vec![],
             audio_tracks: vec![AudioTrackMix {
                 index: 0,
                 enabled: true,
@@ -3318,8 +3528,313 @@ if ($res -like "ERROR*") { exit 1 }
             .expect("Expected keyframe near t=1.0s in Closed-GOP MKV");
         assert!(
             !closed_1s.has_leading_rasl,
-            "Expected Closed-GOP keyframe near t=1.0s to have has_leading_rasl=false: {:?}",
+            "Expected Closed-GOP keyframe near t=1.0s in Closed-GOP MKV: {:?}",
             closed_1s
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn source_time_to_output_time_maps_across_cuts() {
+        let segs = vec![
+            KeptSegment {
+                start: 1.0,
+                end: 4.0,
+                duration: 3.0,
+                transition_after: "hard".to_string(),
+                transition_after_sec: 0.0,
+            },
+            KeptSegment {
+                start: 6.0,
+                end: 10.0,
+                duration: 4.0,
+                transition_after: "crossfade".to_string(),
+                transition_after_sec: 0.5,
+            },
+            KeptSegment {
+                start: 12.0,
+                end: 15.0,
+                duration: 3.0,
+                transition_after: "hard".to_string(),
+                transition_after_sec: 0.0,
+            },
+        ];
+
+        assert!((total_output_duration(&segs) - 9.5).abs() < 1e-6);
+        assert!((source_time_to_output_time(&segs, 0.2) - 0.0).abs() < 1e-6);
+        assert!((source_time_to_output_time(&segs, 2.5) - 1.5).abs() < 1e-6);
+        // Inside first cut [4.0..6.0] clamps to boundary 3.0
+        assert!((source_time_to_output_time(&segs, 5.2) - 3.0).abs() < 1e-6);
+        // Inside second segment [6.0..10.0] starts at 3.0
+        assert!((source_time_to_output_time(&segs, 8.0) - 5.0).abs() < 1e-6);
+        // After 0.5s crossfade overlap, third segment starts at 3.0 + (4.0 - 0.5) = 6.5
+        assert!((source_time_to_output_time(&segs, 13.0) - 7.5).abs() < 1e-6);
+        // Past end clamps to total_output_duration = 9.5
+        assert!((source_time_to_output_time(&segs, 20.0) - 9.5).abs() < 1e-6);
+    }
+
+    fn probe_frame_luma_yavg(ffmpeg: &Path, video: &Path, time_sec: f64) -> f64 {
+        let mut cmd = std::process::Command::new(ffmpeg);
+        configure_command(&mut cmd);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            &format!("{time_sec:.3}"),
+            "-i",
+        ]);
+        cmd.arg(video);
+        cmd.args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"]);
+        let out = cmd.output().expect("Failed to sample frame luma");
+        assert!(
+            out.status.success() && !out.stdout.is_empty(),
+            "Luma sample failed at t={time_sec}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let sum: u64 = out.stdout.iter().map(|&b| b as u64).sum();
+        sum as f64 / out.stdout.len() as f64
+    }
+
+    #[tokio::test]
+    async fn end_to_end_timed_overlays_and_animated_gif_export() {
+        let tmp = std::env::temp_dir().join(format!("zc_timed_gif_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src_mp4 = tmp.join("timed_src.mp4");
+        let gif_path = tmp.join("anim.gif");
+        let png_path = tmp.join("white.png");
+        let ffmpeg = resolve_binary("ffmpeg");
+
+        // 7s dark 640x360 clip with a white corner box at top-left (for HUD overlay cropping)
+        let mut gen_src = std::process::Command::new(&ffmpeg);
+        configure_command(&mut gen_src);
+        gen_src.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=640x360:r=30:d=7,drawbox=x=0:y=0:w=160:h=90:color=white:t=fill",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo:d=7",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ]);
+        gen_src.arg(&src_mp4);
+        let gen_src_out = gen_src.output().expect("Failed to generate timed src mp4");
+        assert!(
+            gen_src_out.status.success(),
+            "timed src gen failed: {}",
+            String::from_utf8_lossy(&gen_src_out.stderr)
+        );
+
+        // Multi-frame animated bright GIF (10fps, 1.0s)
+        let mut gen_gif = std::process::Command::new(&ffmpeg);
+        configure_command(&mut gen_gif);
+        gen_gif.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=yellow:s=64x64:r=10:d=1,drawbox=x=0:y=0:w=32:h=32:color=white:t=fill:enable='eq(mod(n,2),0)'",
+        ]);
+        gen_gif.arg(&gif_path);
+        let gen_gif_out = gen_gif.output().expect("Failed to generate animated GIF");
+        assert!(
+            gen_gif_out.status.success(),
+            "animated GIF gen failed: {}",
+            String::from_utf8_lossy(&gen_gif_out.stderr)
+        );
+
+        // Full-frame solid white PNG for timed static PNG verification
+        let mut gen_png = std::process::Command::new(&ffmpeg);
+        configure_command(&mut gen_png);
+        gen_png.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=white:s=640x360",
+            "-frames:v",
+            "1",
+        ]);
+        gen_png.arg(&png_path);
+        let gen_png_out = gen_png.output().expect("Failed to generate white PNG");
+        assert!(
+            gen_png_out.status.success(),
+            "white PNG gen failed: {}",
+            String::from_utf8_lossy(&gen_png_out.stderr)
+        );
+
+        let gif_b64 = STANDARD.encode(std::fs::read(&gif_path).unwrap());
+        let png_b64 = STANDARD.encode(std::fs::read(&png_path).unwrap());
+
+        let encoder = probe_gpu_encoder();
+        let state = Arc::new(AppState {
+            registry: Arc::new(RwLock::new(MediaRegistry {
+                port: 0,
+                items: HashMap::new(),
+                session_dir: tmp.clone(),
+            })),
+            encoder: Arc::new(RwLock::new(Some(encoder.clone()))),
+            export_cancel: Arc::new(AtomicBool::new(false)),
+            export_child_pid: Arc::new(tokio::sync::Mutex::new(None)),
+            prep_cancel: Arc::new(AtomicBool::new(false)),
+            prep_child_pid: Arc::new(std::sync::Mutex::new(None)),
+            active_pids: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            thumb_sem: Arc::new(tokio::sync::Semaphore::new(2)),
+            base_thumb_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            zoom_thumb_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        });
+
+        let req = ExportRequest {
+            source_path: src_mp4.to_string_lossy().to_string(),
+            output_dir: Some(tmp.to_string_lossy().to_string()),
+            custom_file_name: Some("timed_gif_out.mp4".to_string()),
+            src_width: 640,
+            src_height: 360,
+            out_width: 640,
+            out_height: 360,
+            fps: 30.0,
+            trim_in: 0.0,
+            trim_out: 7.0,
+            cuts: vec![CutRange {
+                id: "c1".to_string(),
+                start: 3.5,
+                end: 4.5,
+                transition: "hard".to_string(),
+                transition_ms: 0,
+            }],
+            base_transform: BaseTransform {
+                scale_x: 1.0,
+                scale_y: 1.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+            },
+            overlays: vec![VideoOverlayConfig {
+                id: "hud-timed".to_string(),
+                name: "White Corner Zoom".to_string(),
+                enabled: true,
+                source_crop: NormRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.25,
+                    h: 0.25,
+                },
+                dest: DestRect {
+                    x: 0.75,
+                    y: 0.75,
+                    w: 0.25,
+                    h: 0.25,
+                    rotation_deg: 0.0,
+                },
+                border_width: 0.0,
+                border_color: "#ffffff".to_string(),
+                border_radius: 0.0,
+                opacity: 1.0,
+                lock_aspect: true,
+                shape: "rect".to_string(),
+                shape_rotation_deg: 0.0,
+                feather: 0.0,
+                start_time: Some(2.0),
+                end_time: Some(3.2),
+            }],
+            text_layer_png_base64: None,
+            timed_overlays: vec![
+                crate::types::TimedOverlayLayer {
+                    id: "gif1".to_string(),
+                    kind: "gif".to_string(),
+                    data_base64: gif_b64,
+                    start_time: Some(2.0),
+                    end_time: Some(3.2),
+                    loop_animation: true,
+                    x_px: 320.0,
+                    y_px: 180.0,
+                    width_px: 192.0,
+                    height_px: 192.0,
+                    rotation_deg: 15.0,
+                    opacity: 1.0,
+                },
+                crate::types::TimedOverlayLayer {
+                    id: "png1".to_string(),
+                    kind: "png".to_string(),
+                    data_base64: png_b64,
+                    start_time: Some(5.0),
+                    end_time: Some(6.5),
+                    loop_animation: true,
+                    x_px: 0.0,
+                    y_px: 0.0,
+                    width_px: 640.0,
+                    height_px: 360.0,
+                    rotation_deg: 0.0,
+                    opacity: 1.0,
+                },
+            ],
+            audio_tracks: vec![AudioTrackMix {
+                index: 0,
+                enabled: true,
+                gain: 1.0,
+            }],
+            master_gain: 1.0,
+            mixdown_audio: true,
+            allow_fast_copy: false,
+            quality_crf: 20,
+        };
+
+        let result = run_export(req, encoder, state, |_| {})
+            .await
+            .expect("Timed overlay + animated GIF export should succeed");
+        let out_path = PathBuf::from(&result.output_path);
+        assert!(out_path.is_file());
+
+        let probed = probe_media(&out_path, "timed_out", 0).expect("ffprobe timed output");
+        assert!(
+            (probed.duration - 6.0).abs() <= 0.3,
+            "Expected ~6.0s duration after 1s cut, got {}",
+            probed.duration
+        );
+        assert_full_decode_clean(&ffmpeg, &out_path);
+        #[cfg(target_os = "windows")]
+        assert_windows_mf_playback_seamless(&out_path, 640, 360, 150);
+
+        let luma_0_5 = probe_frame_luma_yavg(&ffmpeg, &out_path, 0.5);
+        let luma_2_6 = probe_frame_luma_yavg(&ffmpeg, &out_path, 2.6);
+        let luma_4_7 = probe_frame_luma_yavg(&ffmpeg, &out_path, 4.7);
+        let luma_5_8 = probe_frame_luma_yavg(&ffmpeg, &out_path, 5.8);
+
+        assert!(
+            luma_0_5 < 45.0,
+            "Expected dark frame before timed overlays at t=0.5s, got YAVG={luma_0_5:.2}"
+        );
+        assert!(
+            luma_2_6 > luma_0_5 + 20.0,
+            "Expected timed HUD + animated GIF to brighten frame at t=2.6s (0.5s={luma_0_5:.2}, 2.6s={luma_2_6:.2})"
+        );
+        assert!(
+            luma_4_7 > 200.0,
+            "Expected white timed PNG mapped across cut at t=4.7s, got YAVG={luma_4_7:.2}"
+        );
+        assert!(
+            luma_5_8 < 45.0,
+            "Expected dark frame after timed PNG hidden at t=5.8s, got YAVG={luma_5_8:.2}"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronRight,
   Circle,
+  Clock,
   Copy,
   Crop,
   Eye,
@@ -51,7 +52,9 @@ interface InspectorPanelProps {
   outHeight: number;
   srcWidth: number;
   srcHeight: number;
+  duration: number;
   currentTime: number;
+  onSeek: (time: number) => void;
   baseTransform: BaseTransform;
   onChangeBaseTransform: (bt: BaseTransform) => void;
   overlays: VideoOverlayConfig[];
@@ -101,7 +104,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   outHeight,
   srcWidth,
   srcHeight,
+  duration,
   currentTime,
+  onSeek,
   baseTransform,
   onChangeBaseTransform,
   overlays,
@@ -420,6 +425,184 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     </div>
   );
 
+  const renderTimingControls = (opts: {
+    startTime?: number | null;
+    endTime?: number | null;
+    onUpdate: (patch: {
+      startTime?: number | null;
+      endTime?: number | null;
+      loopAnimation?: boolean;
+    }) => void;
+    isGif?: boolean;
+    animDurationSec?: number;
+    loopAnimation?: boolean;
+  }) => {
+    const s = opts.startTime ?? null;
+    const e = opts.endTime ?? null;
+    const hasWindow = s != null || e != null;
+    const maxDur = duration > 0 ? duration : undefined;
+    const round2 = (v: number) => Math.round(v * 100) / 100;
+    const windowSummary = !hasWindow
+      ? "Full clip"
+      : s != null && e != null
+      ? `${formatTimecode(s)} → ${formatTimecode(e)}`
+      : s != null
+      ? `From ${formatTimecode(s)}`
+      : `Until ${formatTimecode(e!)}`;
+
+    return (
+      <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
+        <div className="flex items-center justify-between gap-1.5">
+          <span className="flex items-center gap-1 text-slate-300 font-medium">
+            <Clock className="w-3 h-3 text-slate-400" />
+            <span>Timeline Window</span>
+          </span>
+          <div className="flex items-center gap-1">
+            <span className="font-mono text-[11px] text-slate-300">{windowSummary}</span>
+            {hasWindow && (
+              <button
+                onClick={() => opts.onUpdate({ startTime: null, endTime: null })}
+                title="Show overlay for the full clip"
+                className="px-1.5 py-0.5 rounded-[2px] bg-slate-800 hover:bg-slate-700 text-[10px] text-slate-200"
+              >
+                Full Clip
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button
+            onClick={() => {
+              const t = round2(Math.max(0, maxDur != null ? Math.min(currentTime, maxDur) : currentTime));
+              const nextEnd = e != null && e <= t ? null : e;
+              opts.onUpdate({ startTime: t, endTime: nextEnd });
+            }}
+            title="Start showing this overlay at the current playhead time"
+            className="flex-1 py-1 px-1.5 rounded-[2px] bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-slate-200"
+          >
+            Show Here
+          </button>
+          <button
+            onClick={() => {
+              const t = round2(Math.max(0.05, maxDur != null ? Math.min(currentTime, maxDur) : currentTime));
+              const nextStart = s != null && s >= t ? Math.max(0, round2(t - 0.5)) : s;
+              opts.onUpdate({ startTime: nextStart, endTime: t });
+            }}
+            title="Hide this overlay starting at the current playhead time"
+            className="flex-1 py-1 px-1.5 rounded-[2px] bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-slate-200"
+          >
+            Hide Here
+          </button>
+          {s != null && (
+            <button
+              onClick={() => onSeek(s)}
+              title="Jump playhead to start of this overlay"
+              className="py-1 px-2 rounded-[2px] bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-indigo-300"
+            >
+              Jump
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-2 gap-1.5">
+          <label className="flex items-center justify-between gap-1 bg-slate-950/70 border border-slate-800 px-1.5 py-1 rounded-[2px]">
+            <span className="text-[11px] text-slate-400">Start</span>
+            <input
+              type="number"
+              min={0}
+              max={maxDur}
+              step={0.1}
+              placeholder="0.0s"
+              value={s ?? ""}
+              onChange={(ev) => {
+                const raw = ev.target.value.trim();
+                if (!raw) {
+                  opts.onUpdate({ startTime: null });
+                  return;
+                }
+                const v = Number(raw);
+                if (!Number.isNaN(v)) {
+                  const clamped = Math.max(0, maxDur != null ? Math.min(v, maxDur) : v);
+                  opts.onUpdate({
+                    startTime: round2(clamped),
+                    endTime: e != null && e <= clamped ? null : e,
+                  });
+                }
+              }}
+              className="w-16 bg-transparent text-right font-mono text-[11px] text-white outline-none"
+            />
+          </label>
+          <label className="flex items-center justify-between gap-1 bg-slate-950/70 border border-slate-800 px-1.5 py-1 rounded-[2px]">
+            <span className="text-[11px] text-slate-400">End</span>
+            <input
+              type="number"
+              min={0}
+              max={maxDur}
+              step={0.1}
+              placeholder="End"
+              value={e ?? ""}
+              onChange={(ev) => {
+                const raw = ev.target.value.trim();
+                if (!raw) {
+                  opts.onUpdate({ endTime: null });
+                  return;
+                }
+                const v = Number(raw);
+                if (!Number.isNaN(v)) {
+                  const clamped = Math.max(0, maxDur != null ? Math.min(v, maxDur) : v);
+                  opts.onUpdate({
+                    startTime: s != null && s >= clamped ? Math.max(0, round2(clamped - 0.5)) : s,
+                    endTime: round2(clamped),
+                  });
+                }
+              }}
+              className="w-16 bg-transparent text-right font-mono text-[11px] text-white outline-none"
+            />
+          </label>
+        </div>
+
+        {opts.isGif && (
+          <div className="flex items-center justify-between gap-1 pt-1">
+            <span className="text-[11px] text-emerald-300 font-medium">
+              GIF ({(opts.animDurationSec ?? 1.0).toFixed(2)}s)
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => opts.onUpdate({ loopAnimation: opts.loopAnimation === false })}
+                title="Toggle between looping continuously or playing once"
+                className={`px-2 py-0.5 rounded-[2px] text-[11px] font-medium border ${
+                  opts.loopAnimation !== false
+                    ? "bg-emerald-600/25 border-emerald-500/50 text-emerald-200"
+                    : "bg-slate-800 border-slate-700 text-slate-200"
+                }`}
+              >
+                {opts.loopAnimation !== false ? "Loop GIF" : "Play Once"}
+              </button>
+              <button
+                onClick={() => {
+                  const gifDur = Math.max(0.2, opts.animDurationSec || 1.0);
+                  const startAt = round2(s ?? Math.max(0, currentTime));
+                  const rawEnd = round2(startAt + gifDur);
+                  const endAt = maxDur != null ? Math.min(maxDur, rawEnd) : rawEnd;
+                  opts.onUpdate({
+                    startTime: startAt,
+                    endTime: endAt,
+                    loopAnimation: false,
+                  });
+                }}
+                title="Play GIF once starting at Start / Playhead and match window length to GIF duration"
+                className="px-2 py-0.5 rounded-[2px] bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-emerald-200 border border-slate-700"
+              >
+                Fit GIF
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   // Foreground at TOP -> Background at BOTTOM
   const overlaysTopToBottom = [...overlays].reverse();
   const imagesTopToBottom = [...images].reverse();
@@ -496,7 +679,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               <button
                 onClick={onAddWatermark}
                 disabled={!hasMedia}
-                title="Add a watermark image (PNG/JPG/WebP) with adjustable opacity"
+                title="Add a watermark image or animated GIF (PNG/JPG/WebP/GIF)"
                 className="flex items-center justify-center gap-1.5 py-2.5 px-1.5 bg-emerald-600/15 hover:bg-emerald-600/25 border-r border-slate-800 text-xs font-semibold text-emerald-300 disabled:opacity-35 transition-colors whitespace-nowrap"
               >
                 <ImageIcon className="w-3.5 h-3.5 shrink-0" />
@@ -595,6 +778,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             className="flex-1 truncate font-medium"
                           >
                             {t.name}
+                          </span>
+                        )}
+                        {(t.startTime != null || t.endTime != null) && (
+                          <span
+                            title="Timed visibility window"
+                            className="px-1 py-0.5 bg-violet-500/20 text-violet-200 border border-violet-500/40 rounded-[2px] text-[10px] font-mono shrink-0"
+                          >
+                            {formatTimecode(t.startTime ?? 0)}
                           </span>
                         )}
                         <button
@@ -698,6 +889,19 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             {im.name}
                           </span>
                         )}
+                        {im.isAnimated && (
+                          <span className="px-1 py-0.5 bg-emerald-500/20 text-emerald-200 border border-emerald-500/40 rounded-[2px] text-[9px] font-bold uppercase shrink-0">
+                            GIF
+                          </span>
+                        )}
+                        {(im.startTime != null || im.endTime != null) && (
+                          <span
+                            title="Timed visibility window"
+                            className="px-1 py-0.5 bg-emerald-500/20 text-emerald-200 border border-emerald-500/40 rounded-[2px] text-[10px] font-mono shrink-0"
+                          >
+                            {formatTimecode(im.startTime ?? 0)}
+                          </span>
+                        )}
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
@@ -797,6 +1001,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             className="flex-1 truncate font-medium"
                           >
                             {ov.name}
+                          </span>
+                        )}
+                        {(ov.startTime != null || ov.endTime != null) && (
+                          <span
+                            title="Timed visibility window"
+                            className="px-1 py-0.5 bg-cyan-500/20 text-cyan-200 border border-cyan-500/40 rounded-[2px] text-[10px] font-mono shrink-0"
+                          >
+                            {formatTimecode(ov.startTime ?? 0)}
                           </span>
                         )}
                         <button
@@ -1198,6 +1410,17 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     </div>
                   )}
                 </div>
+
+                {renderTimingControls({
+                  startTime: selectedOverlay.startTime,
+                  endTime: selectedOverlay.endTime,
+                  onUpdate: (patch) =>
+                    onChangeOverlays(
+                      overlays.map((o) =>
+                        o.id === selectedOverlay.id ? { ...o, ...patch } : o
+                      )
+                    ),
+                })}
               </div>
             )}
 
@@ -1278,6 +1501,20 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     )
                   )
                 )}
+
+                {renderTimingControls({
+                  startTime: selectedImage.startTime,
+                  endTime: selectedImage.endTime,
+                  isGif: selectedImage.isAnimated,
+                  animDurationSec: selectedImage.animationDurationSec,
+                  loopAnimation: selectedImage.loopAnimation,
+                  onUpdate: (patch) =>
+                    onChangeImages(
+                      images.map((x) =>
+                        x.id === selectedImage.id ? { ...x, ...patch } : x
+                      )
+                    ),
+                })}
               </div>
             )}
 
@@ -1454,6 +1691,17 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     />
                   </label>
                 </div>
+
+                {renderTimingControls({
+                  startTime: selectedText.startTime,
+                  endTime: selectedText.endTime,
+                  onUpdate: (patch) =>
+                    onChangeTexts(
+                      texts.map((t) =>
+                        t.id === selectedText.id ? { ...t, ...patch } : t
+                      )
+                    ),
+                })}
               </div>
             )}
 

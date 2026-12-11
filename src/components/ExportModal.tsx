@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -28,7 +28,7 @@ import {
   estimateExportSizeBytes,
   getExportEffectiveDuration,
 } from "../engine/sizeEstimator";
-import { renderOverlayLayerPngBase64 } from "../engine/textRenderer";
+import { buildExportOverlayLayers } from "../engine/textRenderer";
 import type {
   AudioTrackState,
   BaseTransform,
@@ -186,14 +186,17 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [result, setResult] = useState<ExportResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const defaultExportDirRef = useRef(defaultExportDir);
+  defaultExportDirRef.current = defaultExportDir;
+
   useEffect(() => {
     if (!isOpen || !media) return;
     setResult(null);
     setErrorMsg(null);
     setProgress(null);
     setCopiedFile(false);
-    setOutputDir(defaultExportDir);
-  }, [isOpen, media, defaultExportDir]);
+    setOutputDir(defaultExportDirRef.current);
+  }, [isOpen, media?.mediaId]);
 
   useEffect(() => {
     if (!isOpen || !media) return;
@@ -357,7 +360,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     });
 
     try {
-      const overlayPng = await renderOverlayLayerPngBase64(
+      const { staticLayerPngBase64, timedOverlays } = await buildExportOverlayLayers(
         outWidth,
         outHeight,
         texts,
@@ -379,7 +382,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         cuts,
         baseTransform,
         overlays,
-        textLayerPngBase64: overlayPng,
+        textLayerPngBase64: staticLayerPngBase64,
+        timedOverlays,
         audioTracks: audioTracks.map((t) => ({
           index: t.info.index,
           enabled: t.enabled && !t.muted && (!anySolo || t.solo),
@@ -394,7 +398,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       const normalizedOut = res.outputPath.replace(/[\\/]+$/, "");
       const lastSep = Math.max(normalizedOut.lastIndexOf("\\"), normalizedOut.lastIndexOf("/"));
       if (lastSep > 0) {
-        onChangeDefaultExportDir(normalizedOut.slice(0, lastSep));
+        const savedDir = normalizedOut.slice(0, lastSep);
+        setOutputDir(savedDir);
+        onChangeDefaultExportDir(savedDir);
       }
       onExportSuccess();
     } catch (e) {

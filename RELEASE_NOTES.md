@@ -1,3 +1,14 @@
+## ZippyClip v0.3.0
+
+### New Features
+- **Timed Overlay Visibility**: Set `Start` and `End` times (`Show Here`, `Hide Here`, `Jump`, `Full Clip`, or drag directly on timeline timing bars) on HUD zoom overlays, images/watermarks, and text overlays—reflected accurately in both live WebGL/Canvas preview and FFmpeg exports (including across middle cuts and transitions).
+- **Animated GIF Overlays**: Drop animated GIFs (explosions, reactions, stingers) onto clips with `ImageDecoder` frame-accurate scrubbing and playback in preview, `Loop GIF` vs `Play Once` mode, one-click `Fit GIF`, and native transparent timed FFmpeg compositing on export.
+
+### Bug Fixes
+- Fixed the green completion banner (`Copy File` / `Show in Folder`) failing to stay visible on the very first export when saving to a newly chosen output folder.
+
+---
+
 ## ZippyClip v0.2.0
 
 ### Export Engine & Performance

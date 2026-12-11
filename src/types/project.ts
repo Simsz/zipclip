@@ -96,6 +96,8 @@ export interface VideoOverlayConfig {
   shape?: OverlayShape;
   shapeRotationDeg?: number;
   feather?: number;
+  startTime?: number | null;
+  endTime?: number | null;
 }
 
 export interface ImageOverlay {
@@ -108,6 +110,11 @@ export interface ImageOverlay {
   opacity: number;
   lockAspect?: boolean;
   dest: DestRect;
+  startTime?: number | null;
+  endTime?: number | null;
+  isAnimated?: boolean;
+  loopAnimation?: boolean;
+  animationDurationSec?: number;
 }
 
 export interface TextOverlay {
@@ -125,6 +132,8 @@ export interface TextOverlay {
   bgColor: string;
   dest: DestRect; // w, h normalized to canvas
   naturalAspect: number; // naturalWidth / naturalHeight at 1:1
+  startTime?: number | null;
+  endTime?: number | null;
 }
 
 export interface BaseTransform {
@@ -197,6 +206,21 @@ export interface ExportResult {
   encoderUsed: string;
 }
 
+export interface TimedOverlayLayer {
+  id: string;
+  kind: "png" | "gif";
+  dataBase64: string;
+  startTime: number | null;
+  endTime: number | null;
+  loopAnimation: boolean;
+  xPx: number;
+  yPx: number;
+  widthPx: number;
+  heightPx: number;
+  rotationDeg: number;
+  opacity: number;
+}
+
 export interface ExportRequest {
   sourcePath: string;
   outputDir: string | null;
@@ -212,6 +236,7 @@ export interface ExportRequest {
   baseTransform: BaseTransform;
   overlays: VideoOverlayConfig[];
   textLayerPngBase64: string | null;
+  timedOverlays?: TimedOverlayLayer[];
   audioTracks: { index: number; enabled: boolean; gain: number }[];
   masterGain: number;
   mixdownAudio: boolean;

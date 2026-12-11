@@ -83,6 +83,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_one() -> f64 {
+    1.0
+}
+
 fn default_shape() -> String {
     "rect".to_string()
 }
@@ -107,6 +111,32 @@ pub struct VideoOverlayConfig {
     pub shape_rotation_deg: f64,
     #[serde(default)]
     pub feather: f64,
+    #[serde(default)]
+    pub start_time: Option<f64>,
+    #[serde(default)]
+    pub end_time: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimedOverlayLayer {
+    pub id: String,
+    pub kind: String,
+    pub data_base64: String,
+    #[serde(default)]
+    pub start_time: Option<f64>,
+    #[serde(default)]
+    pub end_time: Option<f64>,
+    #[serde(default = "default_true")]
+    pub loop_animation: bool,
+    pub x_px: f64,
+    pub y_px: f64,
+    pub width_px: f64,
+    pub height_px: f64,
+    #[serde(default)]
+    pub rotation_deg: f64,
+    #[serde(default = "default_one")]
+    pub opacity: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +205,8 @@ pub struct ExportRequest {
     pub base_transform: BaseTransform,
     pub overlays: Vec<VideoOverlayConfig>,
     pub text_layer_png_base64: Option<String>,
+    #[serde(default)]
+    pub timed_overlays: Vec<TimedOverlayLayer>,
     pub audio_tracks: Vec<AudioTrackMix>,
     pub master_gain: f64,
     pub mixdown_audio: bool,

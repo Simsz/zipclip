@@ -1,4 +1,20 @@
-import type { ImageOverlay, TextOverlay } from "../types/project";
+import type { ImageOverlay, TextOverlay, TimedOverlayLayer } from "../types/project";
+import { getAnimatedFrameAtTime } from "./animatedImageCache";
+
+export function isLayerVisibleAtTime(
+  layer: { enabled: boolean; startTime?: number | null; endTime?: number | null },
+  timeSec: number | null | undefined
+): boolean {
+  if (!layer.enabled) return false;
+  if (timeSec == null || !Number.isFinite(timeSec)) return true;
+  if (layer.startTime != null && Number.isFinite(layer.startTime) && timeSec + 1e-4 < layer.startTime) {
+    return false;
+  }
+  if (layer.endTime != null && Number.isFinite(layer.endTime) && timeSec - 1e-4 > layer.endTime) {
+    return false;
+  }
+  return true;
+}
 
 const imageCache = new Map<string, HTMLImageElement>();
 
@@ -105,15 +121,36 @@ export function renderOverlayCanvas2D(
   canvasH: number,
   texts: TextOverlay[],
   images: ImageOverlay[],
-  onImageLoaded?: () => void
+  onImageLoaded?: () => void,
+  currentTimeSec?: number | null
 ) {
   ctx.clearRect(0, 0, canvasW, canvasH);
 
-  // 1. Watermark Image Overlays (below text, above HUD/video)
+  // 1. Watermark Image & Animated GIF Overlays (below text, above HUD/video)
   for (const imgItem of images) {
-    if (!imgItem.enabled) continue;
-    const imgEl = getCachedImage(imgItem.dataUrl, onImageLoaded);
-    if (!imgEl) continue;
+    if (!isLayerVisibleAtTime(imgItem, currentTimeSec)) continue;
+    let source: CanvasImageSource | null = null;
+    if (imgItem.isAnimated) {
+      const localElapsed =
+        currentTimeSec != null
+          ? Math.max(0, currentTimeSec - (imgItem.startTime ?? 0))
+          : 0;
+      const anim = getAnimatedFrameAtTime(
+        imgItem.dataUrl,
+        localElapsed,
+        imgItem.loopAnimation ?? true,
+        onImageLoaded
+      );
+      if (anim.status === "done") continue;
+      if (anim.status === "frame") {
+        source = anim.bitmap;
+      } else {
+        source = getCachedImage(imgItem.dataUrl, onImageLoaded);
+      }
+    } else {
+      source = getCachedImage(imgItem.dataUrl, onImageLoaded);
+    }
+    if (!source) continue;
 
     const boxW = imgItem.dest.w * canvasW;
     const boxH = imgItem.dest.h * canvasH;
@@ -124,13 +161,13 @@ export function renderOverlayCanvas2D(
     ctx.globalAlpha = Math.max(0, Math.min(1, imgItem.opacity));
     ctx.translate(cx, cy);
     ctx.rotate((imgItem.dest.rotationDeg * Math.PI) / 180);
-    ctx.drawImage(imgEl, -boxW / 2, -boxH / 2, boxW, boxH);
+    ctx.drawImage(source, -boxW / 2, -boxH / 2, boxW, boxH);
     ctx.restore();
   }
 
   // 2. Text Overlays
   for (const item of texts) {
-    if (!item.enabled || !item.text.trim()) continue;
+    if (!isLayerVisibleAtTime(item, currentTimeSec) || !item.text.trim()) continue;
     const metrics = measureNaturalTextMetrics(item);
     const boxW = item.dest.w * canvasW;
     const boxH = item.dest.h * canvasH;
@@ -197,4 +234,122 @@ export async function renderOverlayLayerPngBase64(
   if (!ctx) return null;
   renderOverlayCanvas2D(ctx, outW, outH, activeTexts, activeImages);
   return canvas.toDataURL("image/png");
+}
+
+function stripDataUrlBase64(dataUrl: string): string {
+  const idx = dataUrl.indexOf("base64,");
+  return idx >= 0 ? dataUrl.slice(idx + 7) : dataUrl;
+}
+
+function isLayerTimed(layer: { startTime?: number | null; endTime?: number | null }): boolean {
+  return layer.startTime != null || layer.endTime != null;
+}
+
+export async function buildExportOverlayLayers(
+  outW: number,
+  outH: number,
+  texts: TextOverlay[],
+  images: ImageOverlay[]
+): Promise<{
+  staticLayerPngBase64: string | null;
+  timedOverlays: TimedOverlayLayer[];
+}> {
+  const activeTexts = texts.filter((t) => t.enabled && t.text.trim().length > 0);
+  const activeImages = images.filter((i) => i.enabled);
+
+  const staticTexts = activeTexts.filter((t) => !isLayerTimed(t));
+  const timedTexts = activeTexts.filter((t) => isLayerTimed(t));
+
+  const isGifAnimated = (i: ImageOverlay) =>
+    Boolean(i.isAnimated && i.dataUrl.toLowerCase().startsWith("data:image/gif"));
+
+  const staticImages = activeImages.filter((i) => !isGifAnimated(i) && !isLayerTimed(i));
+  const timedStaticImages = activeImages.filter((i) => !isGifAnimated(i) && isLayerTimed(i));
+  const animatedGifImages = activeImages.filter((i) => isGifAnimated(i));
+
+  await Promise.all(
+    [...staticImages, ...timedStaticImages].map((i) => loadImageAsync(i.dataUrl))
+  );
+
+  let staticLayerPngBase64: string | null = null;
+  if (staticTexts.length > 0 || staticImages.length > 0) {
+    const canvas = document.createElement("canvas");
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      renderOverlayCanvas2D(ctx, outW, outH, staticTexts, staticImages);
+      staticLayerPngBase64 = canvas.toDataURL("image/png");
+    }
+  }
+
+  const timedOverlays: TimedOverlayLayer[] = [];
+
+  // Render timed static images first (preserving below-text z-order)
+  for (const im of timedStaticImages) {
+    const canvas = document.createElement("canvas");
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) continue;
+    renderOverlayCanvas2D(ctx, outW, outH, [], [im]);
+    timedOverlays.push({
+      id: im.id,
+      kind: "png",
+      dataBase64: stripDataUrlBase64(canvas.toDataURL("image/png")),
+      startTime: im.startTime ?? null,
+      endTime: im.endTime ?? null,
+      loopAnimation: true,
+      xPx: 0,
+      yPx: 0,
+      widthPx: outW,
+      heightPx: outH,
+      rotationDeg: 0,
+      opacity: 1,
+    });
+  }
+
+  // Animated GIF overlays (may be full-clip or timed)
+  for (const im of animatedGifImages) {
+    timedOverlays.push({
+      id: im.id,
+      kind: "gif",
+      dataBase64: stripDataUrlBase64(im.dataUrl),
+      startTime: im.startTime ?? null,
+      endTime: im.endTime ?? null,
+      loopAnimation: im.loopAnimation ?? true,
+      xPx: Math.round(im.dest.x * outW),
+      yPx: Math.round(im.dest.y * outH),
+      widthPx: Math.max(2, Math.round(im.dest.w * outW)),
+      heightPx: Math.max(2, Math.round(im.dest.h * outH)),
+      rotationDeg: im.dest.rotationDeg,
+      opacity: Math.max(0, Math.min(1, im.opacity)),
+    });
+  }
+
+  // Timed text overlays on top
+  for (const t of timedTexts) {
+    const canvas = document.createElement("canvas");
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) continue;
+    renderOverlayCanvas2D(ctx, outW, outH, [t], []);
+    timedOverlays.push({
+      id: t.id,
+      kind: "png",
+      dataBase64: stripDataUrlBase64(canvas.toDataURL("image/png")),
+      startTime: t.startTime ?? null,
+      endTime: t.endTime ?? null,
+      loopAnimation: true,
+      xPx: 0,
+      yPx: 0,
+      widthPx: outW,
+      heightPx: outH,
+      rotationDeg: 0,
+      opacity: 1,
+    });
+  }
+
+  return { staticLayerPngBase64, timedOverlays };
 }

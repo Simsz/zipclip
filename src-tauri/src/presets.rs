@@ -224,6 +224,8 @@ mod tests {
                 shape: "rect".to_string(),
                 shape_rotation_deg: 0.0,
                 feather: 0.0,
+                start_time: None,
+                end_time: None,
             }],
         }
     }
